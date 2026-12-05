@@ -49,7 +49,12 @@ pub use laravel_database::model::{
     FillRef, FillTarget, Hop, Increment, Inverse, IsMorphQuery, JoinColumn, JoinItem, JoinMorph, JoinMorphField,
     JoinMorphPath, JoinRows, JoinTable, MassUpdateBuilder, MorphField, MorphPair, MorphParent, MorphShared, MorphSlot,
     MorphToRelation, Null, OfMany, Parent, ParentQuery, QueryTable, RelationKeys, Scope, SerdeRename, Shared, Slot,
-    UpdateBuilder, Updates, Variant, joined,
+    UpdateBuilder, Updates, Variant, alias, joined, select_as,
+};
+#[doc(inline)]
+pub use laravel_database::model::{
+    Alias, AliasQuery, ColumnType, OrderBy, Predicate, Ranking, SelectAs, SelectList, Typed, Union, View, ViewQuery,
+    ViewTable, Window, WindowColumn, WindowOrder, Windowed, count, dense_rank, rank, row_number, typed, value, window,
 };
 #[doc(inline)]
 pub use laravel_database::model::{
@@ -298,6 +303,14 @@ pub use laravel_rust_model_macros::factory;
 ///
 /// Like [`#[model]`](model), the attribute derives `Clone`, `Debug`, and serde's `Serialize`.
 pub use laravel_rust_model_macros::join_row;
+
+/// Makes a struct a [`View`]: the columns of a query's rows, with a typed column for each field.
+///
+/// A query selects the struct with [`db::select_as!`](crate::db::select_as), and its rows become
+/// a table that another query reads, as [`View`] shows. The table is named after the struct in
+/// snake case, or as `#[view(name = "..")]` says. A field reads the column of its own name, or
+/// the one that `#[column("..")]` names.
+pub use laravel_rust_model_macros::view;
 
 /// Makes a struct a model, whose values are rows of a table, with a typed column for each field.
 ///

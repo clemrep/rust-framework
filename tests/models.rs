@@ -662,7 +662,7 @@ async fn typed_columns_match_case_and_compare_with_the_clock() -> laravel::Resul
             ..register("taylor", "otwell@laravel.com")
         })
         .await?;
-        let names = async |condition: db::Condition| {
+        let names = async |condition: db::Predicate<User>| {
             User::query()
                 .filter(condition)
                 .order_by(User::id)
@@ -1623,7 +1623,7 @@ async fn a_joined_query_returns_the_models_own_columns() -> laravel::Result<()> 
         .await?;
 
         let posts = BlogPost::query()
-            .join("users", User::id.eq(BlogPost::user_id))
+            .join(User::query(), User::id.eq(BlogPost::user_id))
             .filter(User::name.eq("Abigail"))
             .get()
             .await?;

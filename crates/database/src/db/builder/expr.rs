@@ -4,6 +4,7 @@ use std::any::Any;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use super::clauses::{Combine, Exists};
 use super::{Builder, JoinKind, Select};
 use crate::db::Value;
 use crate::db::identifier::TableName;
@@ -287,7 +288,28 @@ impl IntoCondition for Search {
 /// let orders = db::table("orders").filter(col("orders.user_id").eq(col("users.id")));
 /// let customers = db::table("users").filter(db::exists(orders));
 /// ```
-pub fn exists<M>(query: Builder<M>) -> Condition {
+///
+/// A model query gives a typed condition. One that reads the query around it says so with
+/// [`correlated`](Builder::correlated), and the condition then only filters a query of those
+/// tables:
+///
+/// ```no_run
+/// # use laravel::db;
+/// # use laravel::model::model;
+/// # #[model] pub struct User { pub id: i64 }
+/// # #[model] pub struct Order { pub id: i64, pub user_id: i64, pub total: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// let large_orders = Order::query()
+///     .correlated::<User>()
+///     .filter(Order::user_id.eq(User::id) & Order::total.gt(1_000));
+/// let customers = User::query().filter(db::exists(large_orders)).get().await?;
+/// # Ok(()) }
+/// ```
+pub fn exists<I, Q: Exists<I>>(query: Q) -> Q::Condition {
+    query.__exists()
+}
+
+pub(crate) fn exists_unchecked<M, S, Mo, Se>(query: Builder<M, S, Mo, Se>) -> Condition {
     Condition(ConditionKind::Exists(Arc::new(query.select)))
 }
 
@@ -300,13 +322,17 @@ pub fn exists<M>(query: Builder<M>) -> Condition {
 /// let term = "%taylor%";
 /// let matches = db::any(["name", "email", "phone"].map(|column| col(column).like(term)));
 /// ```
-pub fn any(conditions: impl IntoIterator<Item: IntoCondition>) -> Condition {
-    conditions
+///
+/// Conditions on a model's columns give a [`Predicate`](super::Predicate) on that model, which a
+/// model query checks as it checks each of them.
+pub fn any<C: Combine>(conditions: impl IntoIterator<Item = C>) -> C::Combined {
+    let any = conditions
         .into_iter()
         .filter_map(IntoCondition::into_condition)
         .fold(Condition(ConditionKind::Any(Vec::new())), |any, condition| {
             any | condition
-        })
+        });
+    C::__combined(any)
 }
 
 /// Return a condition that holds when every one of `conditions` holds. It skips `None` items, and
@@ -317,11 +343,15 @@ pub fn any(conditions: impl IntoIterator<Item: IntoCondition>) -> Condition {
 ///
 /// let complete = db::all(["name", "email"].map(|column| !col(column).is_null()));
 /// ```
-pub fn all(conditions: impl IntoIterator<Item: IntoCondition>) -> Condition {
-    conditions
+///
+/// Conditions on a model's columns give a [`Predicate`](super::Predicate) on that model, which a
+/// model query checks as it checks each of them.
+pub fn all<C: Combine>(conditions: impl IntoIterator<Item = C>) -> C::Combined {
+    let all = conditions
         .into_iter()
         .filter_map(IntoCondition::into_condition)
-        .fold(Condition::always(), |all, condition| all & condition)
+        .fold(Condition::always(), |all, condition| all & condition);
+    C::__combined(all)
 }
 
 /// Read the incoming row's value of `column` in the updates of an
@@ -455,7 +485,8 @@ impl Requalify<'_> {
         match &mut query.from.0 {
             SourceKind::Subquery { query, .. } => self.select(Arc::make_mut(query)),
             SourceKind::Union { queries, .. } => queries.iter_mut().for_each(|query| self.select(Arc::make_mut(query))),
-            SourceKind::Table { .. } | SourceKind::Raw(_) => {}
+            // A common table expression reads no table of the query around it.
+            SourceKind::Table { .. } | SourceKind::Cte { .. } | SourceKind::Raw(_) => {}
         }
         for join in &mut query.joins {
             if let SourceKind::Subquery { query, .. } = &mut join.source.0 {
@@ -489,7 +520,10 @@ impl Requalify<'_> {
             ExprKind::Subquery(query) => self.select(Arc::make_mut(query)),
             ExprKind::Condition(condition) => self.condition(condition),
             ExprKind::Relevance(search) => self.search(search),
-            ExprKind::RowNumber(partition, order) => {
+            ExprKind::Window(function, partition, order) => {
+                if let WindowFunction::Aggregate(_, expr) = function {
+                    self.expr(expr);
+                }
                 partition.iter_mut().for_each(|expr| self.expr(expr));
                 order.iter_mut().for_each(|order| self.expr(&mut order.expr));
             }
@@ -592,9 +626,18 @@ pub(crate) enum ExprKind {
     /// `case when matches[0] then 0 when .. else matches.len() end`, the position of the first
     /// condition a row meets.
     Sequence(Vec<Condition>),
-    /// `row_number() over (partition by .. order by ..)`.
-    RowNumber(Vec<Expr>, Vec<Order>),
+    /// A window function, as in `row_number() over (partition by .. order by ..)`.
+    Window(WindowFunction, Vec<Expr>, Vec<Order>),
     Raw(Raw),
+}
+
+/// What a window computes over each row's partition.
+#[derive(Clone, Debug)]
+pub(crate) enum WindowFunction {
+    RowNumber,
+    Rank,
+    DenseRank,
+    Aggregate(Aggregate, Box<Expr>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -680,8 +723,12 @@ impl Expr {
             | ExprKind::Null
             | ExprKind::Vector(_)
             | ExprKind::Random
-            | ExprKind::RowNumber(..)
             | ExprKind::Raw(_) => false,
+            ExprKind::Window(function, partition, order) => {
+                matches!(function, WindowFunction::Aggregate(_, expr) if expr.has_subquery())
+                    || partition.iter().any(Self::has_subquery)
+                    || order.iter().any(|order| order.expr.has_subquery())
+            }
         }
     }
 
@@ -1339,7 +1386,25 @@ impl Condition {
 
 /// `row_number() over (partition by .. order by ..)`, which numbers each partition's rows from 1.
 pub(crate) const fn row_number(partition: Vec<Expr>, order: Vec<Order>) -> Expr {
-    Expr(ExprKind::RowNumber(partition, order))
+    Expr(ExprKind::Window(WindowFunction::RowNumber, partition, order))
+}
+
+impl Expr {
+    /// This expression with each of its aggregates computed over a row's window, so that
+    /// `sum(votes) + 1` reads `sum(votes) over (..) + 1`.
+    pub(crate) fn over_window(self, partition: &[Self], order: &[Order]) -> Self {
+        let over = |expr: Box<Self>| Box::new(expr.over_window(partition, order));
+        Self(match self.0 {
+            ExprKind::Aggregate(aggregate, expr) => ExprKind::Window(
+                WindowFunction::Aggregate(aggregate, expr),
+                partition.to_vec(),
+                order.to_vec(),
+            ),
+            ExprKind::Binary(left, arithmetic, right) => ExprKind::Binary(over(left), arithmetic, over(right)),
+            ExprKind::Function(function, expr) => ExprKind::Function(function, over(expr)),
+            other => other,
+        })
+    }
 }
 
 impl<T: Into<Self>> std::ops::BitAnd<T> for Condition {
@@ -1591,7 +1656,7 @@ impl IntoExpr for Option<Expr> {
 }
 
 /// A query in a value position becomes a subquery that returns one value.
-impl<M> IntoExpr for Builder<M> {
+impl<M, S, Mo, Se> IntoExpr for Builder<M, S, Mo, Se> {
     fn into_expr(self) -> Expr {
         Expr(ExprKind::Subquery(Arc::new(self.select)))
     }
@@ -1745,7 +1810,7 @@ impl<I: IntoIterator<Item: IntoExpr>> IntoList for I {
     }
 }
 
-impl<M> IntoList for Builder<M> {
+impl<M, S, Mo, Se> IntoList for Builder<M, S, Mo, Se> {
     fn __in(self, expr: Expr) -> Condition {
         Condition(ConditionKind::In(expr, List::Subquery(Arc::new(self.select))))
     }
@@ -1967,6 +2032,7 @@ impl Source {
     pub(super) fn qualifier(&self) -> Option<String> {
         match &self.0 {
             SourceKind::Table { alias: Some(alias), .. } | SourceKind::Subquery { alias, .. } => Some(alias.clone()),
+            SourceKind::Cte { name, .. } => Some(name.clone()),
             SourceKind::Table { name, .. } => Some(name.to_string()),
             SourceKind::Union { queries, .. } => Some(union_alias(queries).to_owned()),
             SourceKind::Raw(_) => None,
@@ -1990,6 +2056,12 @@ pub(crate) enum SourceKind {
         all: bool,
         queries: Vec<Arc<Select>>,
     },
+    /// A common table expression, which the query that reads it defines in its `with` clause.
+    Cte {
+        name: String,
+        query: Arc<Select>,
+        recursive: bool,
+    },
     Raw(Raw),
 }
 
@@ -1998,6 +2070,7 @@ pub(crate) enum SourceKind {
 pub(crate) fn union_alias(queries: &[Arc<Select>]) -> &str {
     match queries.first().map(|query| &query.from.0) {
         Some(SourceKind::Table { alias: Some(alias), .. } | SourceKind::Subquery { alias, .. }) => alias,
+        Some(SourceKind::Cte { name, .. }) => name,
         Some(SourceKind::Table { name, alias: None }) => &name.name,
         Some(SourceKind::Union { queries, .. }) => union_alias(queries),
         Some(SourceKind::Raw(_)) | None => "union",

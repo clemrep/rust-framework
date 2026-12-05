@@ -4,6 +4,7 @@ use std::fmt;
 
 use super::{Column, Entries, Model};
 use crate::Result;
+use crate::db::typed::ColumnMarker;
 use crate::db::{IntoExpr, Value, Values};
 use futures_util::future::BoxFuture;
 
@@ -110,12 +111,12 @@ impl<M> Draft<M> {
     /// it, as in `User::email.eq(email)`. It doesn't include values that `col(..)` or `db::raw!`
     /// compared.
     #[must_use]
-    pub fn get<T: 'static>(&self, column: Column<M, T>) -> Option<&T> {
+    pub fn get<T: 'static>(&self, column: Column<M, T, impl ColumnMarker>) -> Option<&T> {
         self.0.value(column.name())
     }
 
     /// Inserts `value` into `column`, replacing any value the draft already has for the column.
-    pub fn set<T>(&mut self, column: Column<M, T>, value: T)
+    pub fn set<T>(&mut self, column: Column<M, T, impl ColumnMarker>, value: T)
     where
         T: IntoExpr + Clone + Send + Sync + 'static,
     {
@@ -243,7 +244,7 @@ impl<M: Model> Changes<M> {
 impl<M> Changes<M> {
     /// Returns whether `column` changed.
     #[must_use]
-    pub fn has<T>(&self, column: Column<M, T>) -> bool {
+    pub fn has<T>(&self, column: Column<M, T, impl ColumnMarker>) -> bool {
         self.columns().any(|name| name == column.name())
     }
 
@@ -268,7 +269,7 @@ impl<M> Changes<M> {
     /// changed columns.
     #[must_use]
     #[track_caller]
-    pub fn old<T>(&self, column: Column<M, T>) -> &T {
+    pub fn old<T>(&self, column: Column<M, T, impl ColumnMarker>) -> &T {
         column.get(self.before())
     }
 
@@ -284,7 +285,7 @@ impl<M> Changes<M> {
         clippy::new_ret_no_self,
         reason = "`new` reads the new value, as `old` reads the old one"
     )]
-    pub fn new<T>(&self, column: Column<M, T>) -> &T {
+    pub fn new<T>(&self, column: Column<M, T, impl ColumnMarker>) -> &T {
         match &self.0 {
             Recorded::Values { after, .. } => column.get(after),
             Recorded::Columns(_) => names_only(),

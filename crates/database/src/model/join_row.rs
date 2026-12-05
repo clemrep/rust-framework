@@ -17,6 +17,7 @@ use super::query::{key_is, missing};
 use super::relation::load_all;
 use super::{Column, ComparableTo, Model, ModelNotFound};
 use crate::Result;
+use crate::db::typed::ColumnMarker;
 use crate::db::{AnyRow, Builder, Expr, FromRow, IntoExpr, Selection, Values, col};
 use crate::pagination::{Paginate, Paginator, SimplePaginator};
 use crate::time::{Timestamp, ZonedDateTime};
@@ -79,7 +80,7 @@ use crate::validation::Sometimes;
 /// `attach` returns an error before running the query when a join row lacks a required column. A
 /// column is required unless it's an `Option`, `#[default]`, a timestamp, or an `id` that the
 /// database generates.
-pub trait JoinRow: Clone + Send + Sync + 'static {
+pub trait JoinRow: crate::db::typed::TableFacts + Clone + Send + Sync + 'static {
     /// The name of the join table.
     const TABLE: &'static str;
 
@@ -289,7 +290,7 @@ impl<J> JoinValues<J> {
 
     /// Sets `column` to `value`, for a [`Fill`](super::Fill) struct's field.
     #[doc(hidden)]
-    pub fn __set<T>(&mut self, column: Column<J, T>, value: impl IntoJoinValue<T>) {
+    pub fn __set<T>(&mut self, column: Column<J, T, impl ColumnMarker>, value: impl IntoJoinValue<T>) {
         let values = std::mem::replace(&mut self.values, Values::new());
         self.values = values.set(column.name(), value.__value());
     }
@@ -297,7 +298,11 @@ impl<J> JoinValues<J> {
     /// Sets `column` to the value of a [`Sometimes`] field when the request sent the field, and
     /// leaves the column unchanged when the request left the field out.
     #[doc(hidden)]
-    pub fn __sometimes<T, V: IntoJoinValue<T>>(&mut self, column: Column<J, T>, value: Sometimes<V>) {
+    pub fn __sometimes<T, V: IntoJoinValue<T>>(
+        &mut self,
+        column: Column<J, T, impl ColumnMarker>,
+        value: Sometimes<V>,
+    ) {
         if let Sometimes::Present(value) = value {
             self.__set(column, value);
         }

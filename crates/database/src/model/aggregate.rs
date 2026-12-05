@@ -3,13 +3,18 @@
 //! A relation's count can filter and order a query. The `with_count` method and its relatives
 //! load counts, sums, maximums, minimums, and averages into a relation field.
 
+use std::fmt;
+use std::marker::PhantomData;
+
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::ComparableTo;
 use super::loaded::Aggregates;
+use super::typed::{OrderBy, Predicate};
 use crate::Result;
-use crate::db::{AnyRow, Condition, Decode, Direction, Expr, IntoExpr, Order};
+use crate::db::typed::Lit;
+use crate::db::{AnyRow, Decode, Direction, Expr, IntoExpr, Order};
 use crate::numeric::Decimal;
 use crate::time::Timestamp;
 use crate::time::civil::{Date, DateTime, Time};
@@ -46,70 +51,94 @@ pub(super) const AGGREGATE: &str = "laravel_aggregate";
 /// # #[model] pub struct Post { pub id: i64, pub user_id: i64 }
 /// let condition = User::posts.count().ge("3");
 /// ```
-#[derive(Clone, Debug)]
+///
+/// Nor does it accept a column, which the count's own query can't read:
+///
+/// ```compile_fail
+/// # use laravel::model::{HasMany, Relation, model};
+/// # #[model] pub struct User { pub id: i64, pub limit: u64, #[has_many] pub posts: HasMany<Post> }
+/// # #[model] pub struct Post { pub id: i64, pub user_id: i64 }
+/// let condition = User::posts.count().ge(User::limit);
+/// ```
 #[must_use = "a count does nothing until a query compares or orders by it"]
-pub struct RelationCount(Expr);
+pub struct RelationCount<M>(Expr, PhantomData<fn() -> M>);
 
-impl RelationCount {
-    pub(super) const fn new(subquery: Expr) -> Self {
-        Self(subquery)
-    }
-
-    /// Matches rows whose count equals `count`.
-    pub fn eq(self, count: impl ComparableTo<u64>) -> Condition {
-        self.0.eq(count.into_expr())
-    }
-
-    /// Matches rows whose count doesn't equal `count`.
-    pub fn ne(self, count: impl ComparableTo<u64>) -> Condition {
-        self.0.ne(count.into_expr())
-    }
-
-    /// Matches rows whose count is less than `count`.
-    pub fn lt(self, count: impl ComparableTo<u64>) -> Condition {
-        self.0.lt(count.into_expr())
-    }
-
-    /// Matches rows whose count is less than or equal to `count`.
-    pub fn le(self, count: impl ComparableTo<u64>) -> Condition {
-        self.0.le(count.into_expr())
-    }
-
-    /// Matches rows whose count is greater than `count`.
-    pub fn gt(self, count: impl ComparableTo<u64>) -> Condition {
-        self.0.gt(count.into_expr())
-    }
-
-    /// Matches rows whose count is greater than or equal to `count`.
-    pub fn ge(self, count: impl ComparableTo<u64>) -> Condition {
-        self.0.ge(count.into_expr())
-    }
-
-    /// Matches rows whose count is between `low` and `high`, including both ends.
-    pub fn between(self, low: impl ComparableTo<u64>, high: impl ComparableTo<u64>) -> Condition {
-        self.0.between(low.into_expr(), high.into_expr())
-    }
-
-    /// Orders by the count, smallest first.
-    pub fn asc(self) -> Order {
-        self.0.order(Direction::Asc)
-    }
-
-    /// Orders by the count, largest first.
-    pub fn desc(self) -> Order {
-        self.0.order(Direction::Desc)
+impl<M> Clone for RelationCount<M> {
+    fn clone(&self) -> Self {
+        Self::new(self.0.clone())
     }
 }
 
-impl IntoExpr for RelationCount {
+impl<M> fmt::Debug for RelationCount<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("RelationCount").field(&self.0).finish()
+    }
+}
+
+impl<M> RelationCount<M> {
+    pub(super) const fn new(subquery: Expr) -> Self {
+        Self(subquery, PhantomData)
+    }
+
+    /// Matches rows whose count equals `count`.
+    pub fn eq(self, count: impl ComparableTo<u64, Facts = Lit>) -> Predicate<M> {
+        Predicate::new(self.0.eq(count.into_expr()))
+    }
+
+    /// Matches rows whose count doesn't equal `count`.
+    pub fn ne(self, count: impl ComparableTo<u64, Facts = Lit>) -> Predicate<M> {
+        Predicate::new(self.0.ne(count.into_expr()))
+    }
+
+    /// Matches rows whose count is less than `count`.
+    pub fn lt(self, count: impl ComparableTo<u64, Facts = Lit>) -> Predicate<M> {
+        Predicate::new(self.0.lt(count.into_expr()))
+    }
+
+    /// Matches rows whose count is less than or equal to `count`.
+    pub fn le(self, count: impl ComparableTo<u64, Facts = Lit>) -> Predicate<M> {
+        Predicate::new(self.0.le(count.into_expr()))
+    }
+
+    /// Matches rows whose count is greater than `count`.
+    pub fn gt(self, count: impl ComparableTo<u64, Facts = Lit>) -> Predicate<M> {
+        Predicate::new(self.0.gt(count.into_expr()))
+    }
+
+    /// Matches rows whose count is greater than or equal to `count`.
+    pub fn ge(self, count: impl ComparableTo<u64, Facts = Lit>) -> Predicate<M> {
+        Predicate::new(self.0.ge(count.into_expr()))
+    }
+
+    /// Matches rows whose count is between `low` and `high`, including both ends.
+    pub fn between(
+        self,
+        low: impl ComparableTo<u64, Facts = Lit>,
+        high: impl ComparableTo<u64, Facts = Lit>,
+    ) -> Predicate<M> {
+        Predicate::new(self.0.between(low.into_expr(), high.into_expr()))
+    }
+
+    /// Orders by the count, smallest first.
+    pub fn asc(self) -> OrderBy<M> {
+        OrderBy::new(self.0.order(Direction::Asc))
+    }
+
+    /// Orders by the count, largest first.
+    pub fn desc(self) -> OrderBy<M> {
+        OrderBy::new(self.0.order(Direction::Desc))
+    }
+}
+
+impl<M> IntoExpr for RelationCount<M> {
     fn into_expr(self) -> Expr {
         self.0
     }
 }
 
-impl From<RelationCount> for Order {
-    fn from(count: RelationCount) -> Self {
-        count.asc()
+impl<M> From<RelationCount<M>> for Order {
+    fn from(count: RelationCount<M>) -> Self {
+        count.0.order(Direction::Asc)
     }
 }
 

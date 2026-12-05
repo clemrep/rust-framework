@@ -3,6 +3,8 @@
 //! The `laravel::model` module in the `laravel-rust` package documents them.
 
 mod aggregate;
+mod alias;
+mod clauses;
 mod column;
 mod create;
 pub(crate) mod embed;
@@ -18,7 +20,11 @@ mod morph;
 pub mod query;
 mod queued;
 mod relation;
+mod select;
+pub mod typed;
 mod update;
+mod view;
+mod window;
 #[doc(hidden)]
 pub mod write;
 
@@ -34,6 +40,9 @@ use crate::db::{Decode, FromRow, IntoExpr, Value};
 use crate::time::Timestamp;
 
 pub use self::aggregate::{Numeric, Ordered, RelationCount};
+#[doc(hidden)]
+pub use self::alias::{__alias_column, __alias_query};
+pub use self::alias::{Alias, AliasQuery};
 #[doc(hidden)]
 pub use self::column::{__Date, __Json, __Text, __Time, __Vector, QueryTable};
 pub use self::column::{Column, ComparableList, ComparableTo};
@@ -87,9 +96,15 @@ pub use self::relation::{
     Eager, ForeignKey, IntoAggregate, IntoCount, IntoEager, IntoHas, ModelList, Relation, RelationQuery,
 };
 #[doc(hidden)]
+pub use self::select::{__select_as, End as __End, Named as __Named, Pair as __Pair};
+pub use self::select::{Select as SelectList, SelectAs, Union};
+pub use self::typed::{ColumnType, OrderBy, Predicate, Typed, count, value};
+#[doc(hidden)]
 pub use self::update::save;
 #[doc(hidden)]
 pub use self::update::{__update_values, MassUpdateBuilder, UpdateBuilder, Updates};
+pub use self::view::{View, ViewQuery, ViewTable};
+pub use self::window::{Ranking, Window, WindowColumn, WindowOrder, Windowed, dense_rank, rank, row_number, window};
 #[doc(hidden)]
 pub use self::write::{
     __delete, __destroy, __first_or_create, __fresh, __insert, __refresh, __update_or_create, __upsert, Assignments,
@@ -98,6 +113,8 @@ pub use self::write::{
 pub use self::write::{Columns, Fill, FillValue, FindOrCreate, FoundOrCreated, UpdateValue};
 #[doc(hidden)]
 pub use self::write::{FillRef, FillTarget};
+pub use crate::__db_select_as as select_as;
+pub use crate::__model_alias as alias;
 pub use crate::__model_joined as joined;
 
 #[doc(hidden)]
@@ -107,7 +124,15 @@ pub use serde as __serde;
 ///
 /// The [`#[model]`](model) attribute implements this trait.
 pub trait Model:
-    Hooks + FromRow + FillTarget<Values = Assignments<Self>> + Clone + Send + Sync + Sized + 'static
+    Hooks
+    + FromRow
+    + FillTarget<Values = Assignments<Self>>
+    + crate::db::typed::TableFacts
+    + Clone
+    + Send
+    + Sync
+    + Sized
+    + 'static
 {
     /// The type of the model's key.
     type Key: ModelKey;

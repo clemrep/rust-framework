@@ -39,18 +39,495 @@ use self::pools::{Lifecycle, Mode, Pools};
 use self::routing::RoutingState;
 
 pub use self::backend::Backend;
+pub(crate) use self::builder::{
+    Arithmetic, ColumnName, ExprKind, On, Requalify, SourceKind, WindowFunction, exists_unchecked, row_number,
+};
 pub use self::builder::{
     Builder, Condition, Direction, Expr, InOrderOfColumn, IntoColumn, IntoCondition, IntoExpr, IntoList, IntoRows,
     IntoSelections, IntoUpdates, MultipleRecordsFound, Order, OrderColumn, Raw, RecordNotFound, Search, Selection,
-    Source, Sql, Values, Vector, all, any, col, excluded, exists, expr, random, search, sub, table, union, union_all,
-    vector,
+    Source, Sql, Values, Vector, all, any, col, cte, excluded, exists, expr, random, recursive_cte, search, sub, table,
+    union, union_all, vector,
 };
 /// What the framework's search crate reads from conditions, orders, and queries. `laravel`
 /// doesn't export them.
 pub use self::builder::{
     BuilderInternals, ColumnTest, ConditionInternals, ExprInternals, Operator, OrderInternals, Test,
 };
-pub(crate) use self::builder::{ColumnName, ExprKind, On, Requalify, SourceKind, row_number};
+pub use self::builder::{
+    ColumnIn, Combine, Exists, Filter, GroupBy, Having, JoinOn, JoinSource, OrderIn, RightJoinSource,
+};
+#[doc(hidden)]
+pub use self::builder::{GroupItem, GroupList, OnCondition, Only};
+
+/// The facts that the compiler checks a typed query with: the tables a query reads, how it is
+/// grouped, and what it selects.
+///
+/// You rarely name them. A model's columns build typed expressions, and a model query checks them:
+///
+/// ```no_run
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// let pages: Vec<(String, Option<i64>)> = Author::query()
+///     .join(Book::query(), Book::author_id.eq(Author::id))
+///     .group_by(Author::id)
+///     .select((Author::name, Book::pages.sum()))
+///     .having(db::count().gt(1))
+///     .order_by(Book::pages.sum().desc())
+///     .get()
+///     .await?;
+///
+/// let reviewed = Book::query().filter(Book::id.is_in(Review::query().select(Review::book_id)));
+/// let long: Predicate<Book> = Book::pages.ge(300) | Book::title.starts_with("The");
+/// let both = Book::pages.ge(300).and(Author::name.eq("Ursula"));
+/// # Ok(()) }
+/// ```
+///
+/// # What a model query refuses
+///
+/// The database would refuse each of these queries when it runs. A model query doesn't compile
+/// instead.
+///
+/// A query reads its own model and the models it joins. A join on a table's name adds nothing a typed column may read.
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Author::query().filter(Book::title.eq("Solaris"));
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Author::query().select(Book::title);
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Author::query().order_by(Book::title.desc());
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Author::query().group_by(Book::author_id);
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Author::query().pluck(Book::title).await?;
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// let most: Option<i64> = Author::query().max(Book::pages).await?;
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Book::query().join(Author::query(), Review::book_id.eq(Book::id));
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Book::query()
+///     .join("authors", db::col("authors.id").eq(db::col("books.author_id")))
+///     .filter(Author::name.eq("Ursula"));
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Author::first_where(Book::title.eq("Solaris")).await?;
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Author::query().filter(Book::id.eq(1)).delete().await?;
+/// # Ok(()) }
+/// ```
+///
+///
+/// An aggregate belongs in `select`, in `having`, or in the `order_by` of a grouped query, and never inside another aggregate.
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Book::query().filter(Book::pages.sum().gt(1000));
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Book::query().having(Book::pages.sum().gt(1000));
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Book::query().order_by(Book::pages.sum().desc());
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Book::query().select(Book::pages.sum().max());
+/// # Ok(()) }
+/// ```
+///
+///
+/// A grouped query reads its grouped columns and aggregates. Without `group_by`, a query selects columns or aggregates, not both. A model query returns its models when grouped by their key.
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Book::query().group_by(Book::author_id).select(Book::title).get().await?;
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Book::query().select((Book::title, db::count())).get().await?;
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Book::query().group_by(Book::author_id).order_by(Book::title.expr().desc());
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Book::query().group_by(Book::author_id).having(Book::title.expr().eq("Solaris"));
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Book::query().group_by(Book::author_id).get().await?;
+/// # Ok(()) }
+/// ```
+///
+///
+/// A value has its column's type, a subquery selects one value of that kind of type, and each method belongs to the types it fits.
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Book::query().filter(Book::pages.eq("many"));
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Author::query().filter(Author::id.is_in(Book::query().select(Book::title)));
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Book::query().filter(Book::pages.eq(Book::query().select((Book::pages, Book::id))));
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Book::query().filter(Book::pages.like("3%"));
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Book::query().filter(Book::pages.is_null());
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// Book::query().select(Book::title.sum());
+/// # Ok(()) }
+/// ```
+///
+///
+/// The rows have the types of the selection, and what a `left_join` brings in is an `Option`.
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// let rows: Vec<(String, String)> = Book::query().select((Book::title, Book::pages)).get().await?;
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// let rows: Vec<(String, String)> = Author::query()
+///     .left_join(Book::query(), Book::author_id.eq(Author::id))
+///     .select((Author::name, Book::title))
+///     .get()
+///     .await?;
+/// # Ok(()) }
+/// ```
+///
+///
+/// A condition belongs to the model it reads. `&` and `|` join conditions on one model, and `and` and `or` join conditions on two.
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// let condition: Predicate<Author> = Book::pages.gt(300);
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db::{self, Predicate};
+/// # use laravel::model::model;
+/// # #[model] pub struct Author { pub id: i64, pub name: String }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// let condition = Book::pages.gt(300) & Author::name.eq("Ursula");
+/// # Ok(()) }
+/// ```
+///
+/// A relation's condition is a condition on the model that has the relation, and what it asks of
+/// the related rows is a condition on the related model.
+///
+/// ```compile_fail
+/// # use laravel::db;
+/// # use laravel::model::{HasMany, Relation, model};
+/// # #[model] pub struct Author { pub id: i64, pub name: String, #[has_many] pub books: HasMany<Book> }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// let books = Book::query().filter(Author::books.exists());
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db;
+/// # use laravel::model::{HasMany, Relation, model};
+/// # #[model] pub struct Author { pub id: i64, pub name: String, #[has_many] pub books: HasMany<Book> }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// let authors = Author::query().has_where(Author::books, Author::name.eq("Ursula"));
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db;
+/// # use laravel::model::{HasMany, Relation, model};
+/// # #[model] pub struct Author { pub id: i64, pub name: String, #[has_many] pub books: HasMany<Book> }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// let condition = Author::books.count_where(Review::stars.gt(3)).ge(2);
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db;
+/// # use laravel::model::{HasMany, Relation, model};
+/// # #[model] pub struct Author { pub id: i64, pub name: String, #[has_many] pub books: HasMany<Book> }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// let books = Book::query().order_by(Author::books.count());
+/// # Ok(()) }
+/// ```
+///
+/// A subquery reads the query around it only once it says so with `correlated`, and then only
+/// fits a query of the tables it named.
+///
+/// ```compile_fail
+/// # use laravel::db;
+/// # use laravel::model::{HasMany, Relation, model};
+/// # #[model] pub struct Author { pub id: i64, pub name: String, #[has_many] pub books: HasMany<Book> }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// let books = Book::query().filter(Book::author_id.eq(Author::id));
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db;
+/// # use laravel::model::{HasMany, Relation, model};
+/// # #[model] pub struct Author { pub id: i64, pub name: String, #[has_many] pub books: HasMany<Book> }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// let books = Book::query().correlated::<Author>().filter(Book::author_id.eq(Author::id));
+/// let reviews = Review::query().filter(db::exists(books));
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail
+/// # use laravel::db;
+/// # use laravel::model::{HasMany, Relation, model};
+/// # #[model] pub struct Author { pub id: i64, pub name: String, #[has_many] pub books: HasMany<Book> }
+/// # #[model] pub struct Book { pub id: i64, pub author_id: i64, pub title: String, pub pages: i64 }
+/// # #[model] pub struct Review { pub id: i64, pub book_id: i64, pub stars: i64 }
+/// # async fn example() -> laravel::Result<()> {
+/// let totals = Book::query().select((Book::id, Book::pages.sum()));
+/// let authors = Author::query().filter(db::exists(totals));
+/// # Ok(()) }
+/// ```
+///
+/// # Leaving the checks
+///
+/// A model query takes an untyped expression, such as `col(..)` or `db::raw!(..)`, and a column
+/// name, without checking them. `unchecked` turns a typed condition, expression, or ordering into
+/// an untyped one. Reach for them when a query reads a table under an alias or one that a relation
+/// joins for you.
+pub mod typed {
+    pub use super::builder::facts::*;
+    pub use crate::__db_tables as Tables;
+}
 pub(crate) use self::builder::{Creates, Entries, InlineColumn, Loader, Timestamps};
 pub use self::callbacks::{AfterCommitError, after_commit};
 pub use self::connection::Connection;

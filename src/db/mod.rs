@@ -51,14 +51,26 @@ pub use laravel_database::db::{
     FromRow, InOrderOfColumn, IntoColumn, IntoCondition, IntoExpr, IntoList, IntoRows, IntoSelections, IntoUpdates,
     Json, JsonElement, Literal, Migrations, MultipleRecordsFound, Nullable, Order, OrderColumn, Query, QueryError,
     QueryInfo, Raw, RecordNotFound, ResultSet, SchemaDumps, Search, Selection, Source, Sql, Transaction, Value, Values,
-    Vector, after_commit, all, any, begin, col, connection, connection_for, default_connection, default_connection_for,
-    excluded, exists, expr, is_check_violation, is_foreign_key_violation, is_lost_connection, is_unique_violation,
-    listen, manager, query, random, raw, schema, search, seeder, sqlx, sub, table, transaction,
-    transaction_with_attempts, union, union_all, using_connection, vector,
+    Vector, after_commit, all, any, begin, col, connection, connection_for, cte, default_connection,
+    default_connection_for, excluded, exists, expr, is_check_violation, is_foreign_key_violation, is_lost_connection,
+    is_unique_violation, listen, manager, query, random, raw, recursive_cte, schema, search, seeder, sqlx, sub, table,
+    transaction, transaction_with_attempts, union, union_all, using_connection, vector,
+};
+#[doc(inline)]
+pub use laravel_database::db::{
+    ColumnIn, Combine, Exists, Filter, GroupBy, Having, JoinOn, JoinSource, OrderIn, RightJoinSource, typed,
 };
 /// A struct whose fields are columns of a model's table, re-exported here beside its derive.
 #[doc(inline)]
 pub use laravel_database::model::Embed;
+#[doc(hidden)]
+pub use laravel_database::model::select_as;
+/// The typed expressions of a model query, re-exported here beside the query builder.
+#[doc(inline)]
+pub use laravel_database::model::{
+    ColumnType, OrderBy, Predicate, Ranking, SelectAs, SelectList, Typed, Union, Window, WindowColumn, WindowOrder,
+    Windowed, count, dense_rank, rank, row_number, value, window,
+};
 
 /// Compile a directory of migrations into the binary, defining a function that returns
 /// [`Migrations`].

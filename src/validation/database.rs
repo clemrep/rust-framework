@@ -181,7 +181,7 @@ impl Unique {
     #[must_use]
     pub fn __ignore_route_of<P: Model + RouteModel, C>(
         self,
-        _column: crate::model::Column<P, C>,
+        _column: crate::model::Column<P, C, impl crate::db::typed::ColumnMarker>,
         parameter: impl Into<String>,
     ) -> Self {
         self.ignore_route::<P>(parameter)
@@ -502,7 +502,7 @@ pub trait DatabaseRules {
     /// );
     /// ```
     #[track_caller]
-    fn unique<M, C>(column: crate::model::Column<M, C>) -> Unique
+    fn unique<M, C>(column: crate::model::Column<M, C, impl crate::db::typed::ColumnMarker>) -> Unique
     where
         M: Model,
         C: DeserializeOwned + Into<db::Value<'static>>;
@@ -535,7 +535,7 @@ pub trait DatabaseRules {
     /// }
     /// ```
     #[track_caller]
-    fn exists<M, C>(column: crate::model::Column<M, C>) -> Exists
+    fn exists<M, C>(column: crate::model::Column<M, C, impl crate::db::typed::ColumnMarker>) -> Exists
     where
         M: Model,
         C: DeserializeOwned + Into<db::Value<'static>>;
@@ -585,7 +585,7 @@ pub trait DatabaseRules {
 
 impl DatabaseRules for Rule {
     #[track_caller]
-    fn unique<M, C>(column: crate::model::Column<M, C>) -> Unique
+    fn unique<M, C>(column: crate::model::Column<M, C, impl crate::db::typed::ColumnMarker>) -> Unique
     where
         M: Model,
         C: DeserializeOwned + Into<db::Value<'static>>,
@@ -594,7 +594,7 @@ impl DatabaseRules for Rule {
     }
 
     #[track_caller]
-    fn exists<M, C>(column: crate::model::Column<M, C>) -> Exists
+    fn exists<M, C>(column: crate::model::Column<M, C, impl crate::db::typed::ColumnMarker>) -> Exists
     where
         M: Model,
         C: DeserializeOwned + Into<db::Value<'static>>,
@@ -622,7 +622,7 @@ impl DatabaseRules for Rule {
 /// The `unique` rule a derive gives a field of type `T` for a column.
 #[doc(hidden)]
 #[track_caller]
-pub fn __unique_field<T, M, C>(column: crate::model::Column<M, C>) -> Unique
+pub fn __unique_field<T, M, C>(column: crate::model::Column<M, C, impl crate::db::typed::ColumnMarker>) -> Unique
 where
     M: Model,
     T: crate::model::ComparableTo<C> + DeserializeOwned + Into<db::Value<'static>>,
@@ -633,7 +633,7 @@ where
 /// The `exists` rule a derive gives a field of type `T` for a column.
 #[doc(hidden)]
 #[track_caller]
-pub fn __exists_field<T, M, C>(column: crate::model::Column<M, C>) -> Exists
+pub fn __exists_field<T, M, C>(column: crate::model::Column<M, C, impl crate::db::typed::ColumnMarker>) -> Exists
 where
     M: Model,
     T: crate::model::ComparableTo<C> + DeserializeOwned + Into<db::Value<'static>>,

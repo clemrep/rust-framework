@@ -16,6 +16,7 @@ use super::update::Updates;
 use super::{Column, ColumnsOf, Model};
 use crate::Result;
 use crate::auth::RememberToken;
+use crate::db::typed::ColumnMarker;
 use crate::db::{Builder, Condition, IntoCondition, IntoExpr, Values};
 use crate::hash::{Password, PasswordHash};
 use crate::numeric::Decimal;
@@ -268,13 +269,13 @@ impl FillValue<Option<Timestamp>> for Option<ZonedDateTime> {
 )]
 pub trait UpdateValue<T>: Send {
     #[doc(hidden)]
-    fn __update<M: Model, U: Updates<M>>(self, column: Column<M, T>, update: U) -> U
+    fn __update<M: Model, U: Updates<M>>(self, column: Column<M, T, impl ColumnMarker>, update: U) -> U
     where
         T: IntoExpr + Clone + Send + Sync + 'static;
 }
 
 impl<T, V: FillValue<T>> UpdateValue<T> for V {
-    fn __update<M: Model, U: Updates<M>>(self, column: Column<M, T>, update: U) -> U
+    fn __update<M: Model, U: Updates<M>>(self, column: Column<M, T, impl ColumnMarker>, update: U) -> U
     where
         T: IntoExpr + Clone + Send + Sync + 'static,
     {
@@ -295,13 +296,13 @@ pub struct Decrement<T>(pub T);
 macro_rules! arithmetic_values {
     ($($column:ty),*) => { $(
         impl UpdateValue<$column> for Increment<$column> {
-            fn __update<M: Model, U: Updates<M>>(self, column: Column<M, $column>, update: U) -> U {
+            fn __update<M: Model, U: Updates<M>>(self, column: Column<M, $column, impl ColumnMarker>, update: U) -> U {
                 update.__increment(column, self.0)
             }
         }
 
         impl UpdateValue<$column> for Decrement<$column> {
-            fn __update<M: Model, U: Updates<M>>(self, column: Column<M, $column>, update: U) -> U {
+            fn __update<M: Model, U: Updates<M>>(self, column: Column<M, $column, impl ColumnMarker>, update: U) -> U {
                 update.__decrement(column, self.0)
             }
         }
@@ -474,15 +475,15 @@ pub trait Columns<M> {
     fn names(self) -> Vec<&'static str>;
 }
 
-impl<M, T, const N: usize> Columns<M> for [Column<M, T>; N] {
+impl<M, T, C, const N: usize> Columns<M> for [Column<M, T, C>; N] {
     fn names(self) -> Vec<&'static str> {
         self.iter().map(Column::name).collect()
     }
 }
 
 macro_rules! column_tuples {
-    ($(($($item:ident $index:tt),+)),+) => { $(
-        impl<M, $($item),+> Columns<M> for ($(Column<M, $item>,)+) {
+    ($(($($item:ident $name:ident $index:tt),+)),+) => { $(
+        impl<M, $($item, $name),+> Columns<M> for ($(Column<M, $item, $name>,)+) {
             fn names(self) -> Vec<&'static str> {
                 vec![$(self.$index.name()),+]
             }
@@ -491,12 +492,12 @@ macro_rules! column_tuples {
 }
 
 column_tuples!(
-    (A 0),
-    (A 0, B 1),
-    (A 0, B 1, C 2),
-    (A 0, B 1, C 2, D 3),
-    (A 0, B 1, C 2, D 3, E 4),
-    (A 0, B 1, C 2, D 3, E 4, F 5)
+    (A NA 0),
+    (A NA 0, B NB 1),
+    (A NA 0, B NB 1, C NC 2),
+    (A NA 0, B NB 1, C NC 2, D ND 3),
+    (A NA 0, B NB 1, C NC 2, D ND 3, E NE 4),
+    (A NA 0, B NB 1, C NC 2, D ND 3, E NE 4, F NF 5)
 );
 
 #[doc(hidden)]

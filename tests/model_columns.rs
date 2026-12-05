@@ -392,7 +392,7 @@ async fn columns_of_application_types_read_write_and_filter(app: Application) ->
             "a factory leaves the nullable columns NULL"
         );
 
-        let ordered = |filter: db::Condition| async move {
+        let ordered = |filter: db::Predicate<Customer>| async move {
             Customer::query()
                 .filter(filter)
                 .order_by(Customer::balance.desc())

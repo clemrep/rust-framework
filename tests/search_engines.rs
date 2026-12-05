@@ -86,7 +86,7 @@ async fn tickets_filter_on_their_keys() -> laravel::Result<()> {
         .first()
         .await?
         .expect("the login ticket");
-    let found = async |condition: db::Condition| Ticket::search("broken").filter(condition).keys().await;
+    let found = async |condition: db::Predicate<Ticket>| Ticket::search("broken").filter(condition).keys().await;
     assert_eq!(found(Ticket::id.eq(login.id)).await?, [login.id]);
     assert_eq!(found(Ticket::id.is_in([login.id])).await?, [login.id]);
     assert!(found(Ticket::id.ne(login.id)).await?.is_empty());

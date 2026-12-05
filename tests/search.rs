@@ -455,12 +455,12 @@ async fn a_search_rejects_what_only_sql_can_run(app: Application) -> laravel::Re
                         `indexed`, or, on Meilisearch, Typesense, or Turbopuffer, pass the engine's own filter to \
                         `options`";
         for condition in [
-            Post::published.eq(true) | Post::rank.lt(10),
-            !Post::rank.lt(10),
-            Post::rank.between(10, 20),
-            Post::slug.like("rust%"),
+            (Post::published.eq(true) | Post::rank.lt(10)).unchecked(),
+            (!Post::rank.lt(10)).unchecked(),
+            Post::rank.between(10, 20).unchecked(),
+            Post::slug.like("rust%").unchecked(),
             db::Condition::from(db::raw!("views > 1")),
-            db::exists(Author::query()),
+            db::exists(Author::query()).unchecked(),
         ] {
             assert_eq!(error(Post::search("rust").filter(condition)).await, combined);
         }

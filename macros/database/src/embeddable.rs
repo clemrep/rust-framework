@@ -96,9 +96,9 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
 
         impl<M> #columns<M> {
             /// Build the condition that each column equals the matching field of `value`.
-            #vis fn eq(self, value: &#name) -> ::laravel::db::Condition
+            #vis fn eq(self, value: &#name) -> ::laravel::model::Predicate<M>
             where
-                M: 'static,
+                M: ::laravel::db::typed::TableFacts,
             {
                 #(self.#idents.eq(::core::clone::Clone::clone(&value.#idents)))&*
             }
@@ -107,7 +107,10 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
             ///
             /// The condition matches the same rows as `!self.eq(value)`, including rows with NULL
             /// columns.
-            #vis fn ne(self, value: &#name) -> ::laravel::db::Condition {
+            #vis fn ne(self, value: &#name) -> ::laravel::model::Predicate<M>
+            where
+                M: ::laravel::db::typed::TableFacts,
+            {
                 #(self.#idents.ne(::core::clone::Clone::clone(&value.#idents)))|*
             }
         }

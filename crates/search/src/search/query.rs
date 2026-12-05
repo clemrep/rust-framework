@@ -16,7 +16,8 @@ use super::filter::{Filter, Rules, Sort};
 use super::index::{Index, key_json};
 use super::semantic;
 use crate::Result;
-use crate::db::{Builder, Condition, Direction, IntoCondition, Order, OrderColumn};
+use crate::db::typed::Own;
+use crate::db::{self, Builder, Condition, Direction, Order, OrderColumn};
 use crate::error::{ErrorInternals as _, returned_here};
 use crate::model::{IntoEager, Model};
 use crate::pagination::{Paginate, Paginator, SimplePaginator, paginate_with, simple_paginate_with};
@@ -232,7 +233,7 @@ impl<M: Searchable> Query<M> {
     /// `is_not_in`, `is_null`, or `is_not_null`. Each call adds to the earlier conditions with
     /// `and`. A `None` adds no condition. A condition combined with `&`, `|`, or `!`, or one that
     /// only SQL can run, fails when the search runs.
-    pub fn filter(mut self, condition: impl IntoCondition) -> Self {
+    pub fn filter<I>(mut self, condition: impl db::Filter<M, Own<M>, I>) -> Self {
         self.filters.extend(condition.into_condition());
         self
     }

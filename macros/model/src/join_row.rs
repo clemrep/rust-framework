@@ -113,6 +113,8 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
     };
     let created_at = stamp("created_at");
     let updated_at = stamp("updated_at");
+    let column_names = format_ident!("__{}_columns", snake_case(&name.to_string()));
+    let column_idents: Vec<_> = columns.iter().map(|column| &column.ident).collect();
     let constants = columns.iter().map(|Column { ident, ty, name, .. }| {
         let lint = ident.unraw().to_string().chars().any(char::is_lowercase).then(
             || quote!(#[expect(non_upper_case_globals, reason = "a column's constant is named after its field")]),
@@ -121,7 +123,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
         quote_spanned! {ty.span()=>
             #[doc = #doc]
             #lint
-            #vis const #ident: #laravel::Column<Self, #ty> = #laravel::Column::__new(
+            #vis const #ident: #laravel::Column<Self, #ty, #column_names::#ident> = #laravel::Column::__new(
                 #table,
                 #name,
                 |__laravel_row| &__laravel_row.#ident,
@@ -191,6 +193,26 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
     let derives = derives();
 
     Ok(quote! {
+        #[doc(hidden)]
+        #[allow(non_camel_case_types, unreachable_pub, reason = "each type is named after its field")]
+        #vis mod #column_names {
+            #(
+                #[derive(Debug)]
+                pub struct #column_idents;
+
+                impl ::laravel::db::typed::ColumnMarker for #column_idents {}
+            )*
+        }
+
+        impl ::laravel::db::typed::TableFacts for #name {}
+        impl ::laravel::db::typed::JoinTable for #name {}
+
+        #(
+            impl ::laravel::db::typed::GroupName<#name> for #column_names::#column_idents {
+                type Group = ::laravel::db::typed::Col<#name, #column_names::#column_idents>;
+            }
+        )*
+
         #derives
         #item
 

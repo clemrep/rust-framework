@@ -46,7 +46,9 @@ pub trait ColumnsOf<M>: Copy + Send + Sync + 'static {
     fn __apply(&self, value: Self::Value, model: &mut M);
 }
 
-impl<M: 'static, T: IntoExpr + Clone + Send + Sync + 'static> ColumnsOf<M> for Column<M, T> {
+impl<M: 'static, T: IntoExpr + Clone + Send + Sync + 'static, C: crate::db::typed::ColumnMarker> ColumnsOf<M>
+    for Column<M, T, C>
+{
     type Value = T;
 
     fn __name(&self) -> &'static str {

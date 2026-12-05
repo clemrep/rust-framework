@@ -19,17 +19,19 @@ use super::join_row::{JoinColumn, JoinItem, JoinRow};
 use super::loaded::Slot;
 use super::morph::{JoinMorphPath, MorphPair, MorphType, Variant, fill_morph};
 use super::query::__query;
+use super::typed::Predicate;
 use super::write::attributes;
 use super::{
     Column, CreateBuilder, Creates, Entries, InlineColumn, Loader, ManyToMany, Model, ModelKey, Parent, QueryTable,
 };
 use crate::Result;
 use crate::db::identifier::TableName;
+use crate::db::typed::ColumnMarker;
+use crate::db::typed::Own;
+use crate::db::{self, Direction, SourceKind, col, exists, exists_unchecked, row_number, sub};
 use crate::db::{
-    AnyRow, Builder, Condition, Decode, Driver, Expr, FromRow, IntoCondition, IntoExpr, On, Requalify, Selection,
-    Source,
+    AnyRow, Builder, Condition, Decode, Driver, Expr, FromRow, IntoExpr, On, Requalify, Selection, Source,
 };
-use crate::db::{Direction, SourceKind, col, exists, row_number, sub};
 
 /// The most keys that one eager-loading query binds. Larger key lists run as several queries, so
 /// no query exceeds a database's limit on bound parameters.
@@ -129,6 +131,10 @@ pub trait Relation<M: Model>: Copy + Send + Sync + 'static {
     /// The model the relation returns.
     type Related: Model;
 
+    /// The tables that a condition on the related rows may read: the related model, and the
+    /// model that a through relation goes through.
+    type Tables;
+
     /// Loads this relation, and loads `relations` into each related model.
     ///
     /// The `relations` are one relation or a tuple of them, such as
@@ -153,8 +159,11 @@ pub trait Relation<M: Model>: Copy + Send + Sync + 'static {
     ///
     /// Panics when `self` isn't a relation method that `#[model]` generated.
     #[track_caller]
-    fn query(self, clauses: impl FnOnce(Builder<Self::Related>) -> Builder<Self::Related>) -> Eager<M, Self::Related> {
-        Eager::of::<Self>().query(clauses)
+    fn query(
+        self,
+        clauses: impl FnOnce(Builder<Self::Related, Self::Tables>) -> Builder<Self::Related, Self::Tables>,
+    ) -> Eager<M, Self::Related> {
+        Eager::of::<Self>().query(|query| clauses(query.restated()).restated())
     }
 
     /// Returns the condition that a model has at least one related row, as a correlated `exists`
@@ -166,8 +175,8 @@ pub trait Relation<M: Model>: Copy + Send + Sync + 'static {
     ///
     /// Panics when `self` isn't a relation method that `#[model]` generated.
     #[track_caller]
-    fn exists(self) -> Condition {
-        self.__relation().exists(__query::<Self::Related>())
+    fn exists(self) -> Predicate<M> {
+        Predicate::new(self.__relation().exists(__query::<Self::Related>()))
     }
 
     /// Returns the condition that a model has at least one related row that meets `condition`,
@@ -179,9 +188,9 @@ pub trait Relation<M: Model>: Copy + Send + Sync + 'static {
     ///
     /// Panics when `self` isn't a relation method that `#[model]` generated.
     #[track_caller]
-    fn exists_where(self, condition: impl IntoCondition) -> Condition {
+    fn exists_where<I>(self, condition: impl db::Filter<Self::Related, Self::Tables, I>) -> Predicate<M> {
         let query = __query::<Self::Related>().filter(condition.into_condition());
-        self.__relation().exists(query)
+        Predicate::new(self.__relation().exists(query))
     }
 
     /// Returns the number of a model's related rows, as a correlated subquery.
@@ -193,7 +202,7 @@ pub trait Relation<M: Model>: Copy + Send + Sync + 'static {
     ///
     /// Panics when `self` isn't a relation method that `#[model]` generated.
     #[track_caller]
-    fn count(self) -> RelationCount {
+    fn count(self) -> RelationCount<M> {
         RelationCount::new(self.__relation().count(__query::<Self::Related>()))
     }
 
@@ -204,7 +213,7 @@ pub trait Relation<M: Model>: Copy + Send + Sync + 'static {
     ///
     /// Panics when `self` isn't a relation method that `#[model]` generated.
     #[track_caller]
-    fn count_where(self, condition: impl IntoCondition) -> RelationCount {
+    fn count_where<I>(self, condition: impl db::Filter<Self::Related, Self::Tables, I>) -> RelationCount<M> {
         let query = __query::<Self::Related>().filter(condition.into_condition());
         RelationCount::new(self.__relation().count(query))
     }
@@ -240,6 +249,9 @@ pub trait __RelationMethod<M: Model> {
     /// The model that the relation returns, or a `#[morph]` enum.
     type Related;
 
+    /// The tables that a condition on the related rows may read.
+    type Tables;
+
     fn __with<F: 'static>(query: Builder<M>) -> Builder<M>;
 
     /// Returns the condition that a model has a related row that meets `condition`.
@@ -248,6 +260,7 @@ pub trait __RelationMethod<M: Model> {
 
 impl<M: Model, Q: RelationQuery> __RelationMethod<M> for Q {
     type Related = Q::Related;
+    type Tables = Q::Tables;
 
     #[track_caller]
     fn __with<F: 'static>(query: Builder<M>) -> Builder<M> {
@@ -274,6 +287,9 @@ pub trait IntoHas<M: Model> {
     /// The model that the relation returns, or the `#[morph]` enum of a `#[morph_to]` relation.
     type Related;
 
+    /// The tables that a condition on the related rows may read.
+    type Tables;
+
     /// Returns the condition that a model has a related row that meets `condition`.
     #[doc(hidden)]
     fn __exists(self, condition: Option<Condition>) -> Condition;
@@ -290,6 +306,7 @@ pub trait IntoHas<M: Model> {
 
 impl<M: Model, Q: __RelationMethod<M>, F: Fn(&M) -> Q + Copy + Send + Sync + 'static> IntoHas<M> for F {
     type Related = Q::Related;
+    type Tables = Q::Tables;
 
     #[track_caller]
     fn __exists(self, condition: Option<Condition>) -> Condition {
@@ -299,6 +316,7 @@ impl<M: Model, Q: __RelationMethod<M>, F: Fn(&M) -> Q + Copy + Send + Sync + 'st
 
 impl<M: Model, Q: RelationQuery, F: Fn(&M) -> Q + Copy + Send + Sync + 'static> Relation<M> for F {
     type Related = Q::Related;
+    type Tables = Q::Tables;
 }
 
 /// Marks a model with a `#[belongs_to]` relation to `N`, which
@@ -339,6 +357,9 @@ pub trait RelationQuery {
     /// The model that the query returns.
     type Related: Model;
 
+    /// The tables that the query reads.
+    type Tables;
+
     /// Returns `create` with the columns that creating through the relation sets, such as its
     /// foreign key.
     #[doc(hidden)]
@@ -357,20 +378,22 @@ pub trait RelationQuery {
 )]
 pub trait __Counts: RelationQuery {}
 
-impl<N: Model> __Counts for Builder<N> {}
+impl<N: Model, S> __Counts for Builder<N, S> {}
 
 impl<P: Model, N: Model, J: JoinItem<N>> __Counts for ManyToMany<P, N, J> {}
 
-impl<N: Model> RelationQuery for Builder<N> {
+impl<N: Model, S> RelationQuery for Builder<N, S> {
     type Related = N;
+    type Tables = S;
 
     fn __through(self, create: CreateBuilder<N>) -> CreateBuilder<N> {
-        create.through_query(self)
+        create.through_query(self.restated())
     }
 }
 
 impl<P: Model, N: Model, J: JoinItem<N>> RelationQuery for ManyToMany<P, N, J> {
     type Related = N;
+    type Tables = Own<N>;
 
     fn __through(self, create: CreateBuilder<N>) -> CreateBuilder<N> {
         self.attaching(create)
@@ -686,7 +709,7 @@ impl<M: Model, N: Model> Loader<M> for Aggregated<M, N> {
 }
 
 /// Methods that load and filter by a model's relations.
-impl<M: Model> Builder<M> {
+impl<M: Model, S> Builder<M, S> {
     /// Loads `relations` into the models that the query returns, with one query for each level
     /// of each relation.
     ///
@@ -706,7 +729,7 @@ impl<M: Model> Builder<M> {
     /// ```
     #[track_caller]
     pub fn with(self, relations: impl IntoEager<M>) -> Self {
-        relations.__with(self)
+        relations.__with(self.restated()).restated()
     }
 
     /// Counts the related rows of a relation, or of each relation in a tuple, without loading
@@ -726,7 +749,7 @@ impl<M: Model> Builder<M> {
     /// ```
     #[track_caller]
     pub fn with_count(self, relations: impl IntoCount<M>) -> Self {
-        relations.__aggregate(self, &Aggregate::Count)
+        relations.__aggregate(self.restated(), &Aggregate::Count).restated()
     }
 
     /// Checks whether each model has related rows of a relation, or of each relation in a tuple,
@@ -745,7 +768,7 @@ impl<M: Model> Builder<M> {
     /// ```
     #[track_caller]
     pub fn with_exists(self, relations: impl IntoCount<M>) -> Self {
-        relations.__aggregate(self, &Aggregate::Exists)
+        relations.__aggregate(self.restated(), &Aggregate::Exists).restated()
     }
 
     /// Adds up `column` over each model's related rows, without loading them.
@@ -784,7 +807,7 @@ impl<M: Model> Builder<M> {
     /// let query = User::query().with_sum(User::posts, User::votes);
     /// ```
     #[track_caller]
-    pub fn with_sum<R, C, T>(self, relation: R, column: Column<C, T>) -> Self
+    pub fn with_sum<R, C, T>(self, relation: R, column: Column<C, T, impl ColumnMarker>) -> Self
     where
         R: IntoAggregate<M>,
         C: QueryTable<R::Related>,
@@ -792,7 +815,8 @@ impl<M: Model> Builder<M> {
     {
         relation
             .__eager()
-            .__aggregate(self, &Aggregate::sum::<T>(column.name(), column.expr()))
+            .__aggregate(self.restated(), &Aggregate::sum::<T>(column.name(), column.__expr()))
+            .restated()
     }
 
     /// Picks the largest value of `column` among each model's related rows, without loading
@@ -816,14 +840,14 @@ impl<M: Model> Builder<M> {
     /// # Ok(()) }
     /// ```
     #[track_caller]
-    pub fn with_max<R, C, T>(self, relation: R, column: Column<C, T>) -> Self
+    pub fn with_max<R, C, T>(self, relation: R, column: Column<C, T, impl ColumnMarker>) -> Self
     where
         R: IntoAggregate<M>,
         C: QueryTable<R::Related>,
         T: Ordered,
     {
-        let aggregate = Aggregate::extreme::<T>(Function::Max, column.name(), column.expr());
-        relation.__eager().__aggregate(self, &aggregate)
+        let aggregate = Aggregate::extreme::<T>(Function::Max, column.name(), column.__expr());
+        relation.__eager().__aggregate(self.restated(), &aggregate).restated()
     }
 
     /// Picks the smallest value of `column` among each model's related rows, without loading
@@ -832,14 +856,14 @@ impl<M: Model> Builder<M> {
     /// The relation field's `min(column)` returns the value, or `None` when no related row has a
     /// value. It works like [`with_max`](Self::with_max).
     #[track_caller]
-    pub fn with_min<R, C, T>(self, relation: R, column: Column<C, T>) -> Self
+    pub fn with_min<R, C, T>(self, relation: R, column: Column<C, T, impl ColumnMarker>) -> Self
     where
         R: IntoAggregate<M>,
         C: QueryTable<R::Related>,
         T: Ordered,
     {
-        let aggregate = Aggregate::extreme::<T>(Function::Min, column.name(), column.expr());
-        relation.__eager().__aggregate(self, &aggregate)
+        let aggregate = Aggregate::extreme::<T>(Function::Min, column.name(), column.__expr());
+        relation.__eager().__aggregate(self.restated(), &aggregate).restated()
     }
 
     /// Averages `column` over each model's related rows, without loading them.
@@ -847,7 +871,7 @@ impl<M: Model> Builder<M> {
     /// The relation field's `avg(column)` returns the average as an `f64`, like [`Builder::avg`],
     /// or `None` when no related row has a value.
     #[track_caller]
-    pub fn with_avg<R, C, T>(self, relation: R, column: Column<C, T>) -> Self
+    pub fn with_avg<R, C, T>(self, relation: R, column: Column<C, T, impl ColumnMarker>) -> Self
     where
         R: IntoAggregate<M>,
         C: QueryTable<R::Related>,
@@ -855,7 +879,8 @@ impl<M: Model> Builder<M> {
     {
         relation
             .__eager()
-            .__aggregate(self, &Aggregate::avg(column.name(), column.expr()))
+            .__aggregate(self.restated(), &Aggregate::avg(column.name(), column.__expr()))
+            .restated()
     }
 
     /// Keeps the models that have at least one related row.
@@ -885,7 +910,11 @@ impl<M: Model> Builder<M> {
     /// A `#[morph_to]` relation accepts the condition through one of the models it may refer to, as
     /// in `has_where(Comment::commentable.of::<Post>(), ..)`.
     #[track_caller]
-    pub fn has_where<R: IntoHas<M, Related: Model>>(self, relation: R, condition: impl IntoCondition) -> Self {
+    pub fn has_where<R: IntoHas<M, Related: Model>, I>(
+        self,
+        relation: R,
+        condition: impl db::Filter<R::Related, R::Tables, I>,
+    ) -> Self {
         self.filter(relation.__exists(condition.into_condition()))
     }
 
@@ -915,7 +944,11 @@ impl<M: Model> Builder<M> {
     /// comments on a post that doesn't meet the condition or no longer exists, and skips the
     /// comments on other models.
     #[track_caller]
-    pub fn doesnt_have_where<R: IntoHas<M, Related: Model>>(self, relation: R, condition: impl IntoCondition) -> Self {
+    pub fn doesnt_have_where<R: IntoHas<M, Related: Model>, I>(
+        self,
+        relation: R,
+        condition: impl db::Filter<R::Related, R::Tables, I>,
+    ) -> Self {
         self.filter(relation.__missing(condition.into_condition()))
     }
 }
@@ -1050,7 +1083,7 @@ pub trait ModelList<M: Model> {
     /// # Errors
     ///
     /// Returns an error when the query fails or a value can't be decoded.
-    fn load_sum<R, C, T>(&mut self, relation: R, column: Column<C, T>) -> BoxFuture<'_, Result<()>>
+    fn load_sum<R, C, T>(&mut self, relation: R, column: Column<C, T, impl ColumnMarker>) -> BoxFuture<'_, Result<()>>
     where
         R: IntoAggregate<M>,
         C: QueryTable<R::Related>,
@@ -1062,7 +1095,7 @@ pub trait ModelList<M: Model> {
     /// # Errors
     ///
     /// Returns an error when the query fails or a value can't be decoded.
-    fn load_max<R, C, T>(&mut self, relation: R, column: Column<C, T>) -> BoxFuture<'_, Result<()>>
+    fn load_max<R, C, T>(&mut self, relation: R, column: Column<C, T, impl ColumnMarker>) -> BoxFuture<'_, Result<()>>
     where
         R: IntoAggregate<M>,
         C: QueryTable<R::Related>,
@@ -1074,7 +1107,7 @@ pub trait ModelList<M: Model> {
     /// # Errors
     ///
     /// Returns an error when the query fails or a value can't be decoded.
-    fn load_min<R, C, T>(&mut self, relation: R, column: Column<C, T>) -> BoxFuture<'_, Result<()>>
+    fn load_min<R, C, T>(&mut self, relation: R, column: Column<C, T, impl ColumnMarker>) -> BoxFuture<'_, Result<()>>
     where
         R: IntoAggregate<M>,
         C: QueryTable<R::Related>,
@@ -1085,7 +1118,7 @@ pub trait ModelList<M: Model> {
     /// # Errors
     ///
     /// Returns an error when the query fails or a value can't be decoded.
-    fn load_avg<R, C, T>(&mut self, relation: R, column: Column<C, T>) -> BoxFuture<'_, Result<()>>
+    fn load_avg<R, C, T>(&mut self, relation: R, column: Column<C, T, impl ColumnMarker>) -> BoxFuture<'_, Result<()>>
     where
         R: IntoAggregate<M>,
         C: QueryTable<R::Related>,
@@ -1135,7 +1168,7 @@ impl<M: Model> ModelList<M> for [M] {
     }
 
     #[track_caller]
-    fn load_sum<R, C, T>(&mut self, relation: R, column: Column<C, T>) -> BoxFuture<'_, Result<()>>
+    fn load_sum<R, C, T>(&mut self, relation: R, column: Column<C, T, impl ColumnMarker>) -> BoxFuture<'_, Result<()>>
     where
         R: IntoAggregate<M>,
         C: QueryTable<R::Related>,
@@ -1145,7 +1178,7 @@ impl<M: Model> ModelList<M> for [M] {
     }
 
     #[track_caller]
-    fn load_max<R, C, T>(&mut self, relation: R, column: Column<C, T>) -> BoxFuture<'_, Result<()>>
+    fn load_max<R, C, T>(&mut self, relation: R, column: Column<C, T, impl ColumnMarker>) -> BoxFuture<'_, Result<()>>
     where
         R: IntoAggregate<M>,
         C: QueryTable<R::Related>,
@@ -1155,7 +1188,7 @@ impl<M: Model> ModelList<M> for [M] {
     }
 
     #[track_caller]
-    fn load_min<R, C, T>(&mut self, relation: R, column: Column<C, T>) -> BoxFuture<'_, Result<()>>
+    fn load_min<R, C, T>(&mut self, relation: R, column: Column<C, T, impl ColumnMarker>) -> BoxFuture<'_, Result<()>>
     where
         R: IntoAggregate<M>,
         C: QueryTable<R::Related>,
@@ -1165,7 +1198,7 @@ impl<M: Model> ModelList<M> for [M] {
     }
 
     #[track_caller]
-    fn load_avg<R, C, T>(&mut self, relation: R, column: Column<C, T>) -> BoxFuture<'_, Result<()>>
+    fn load_avg<R, C, T>(&mut self, relation: R, column: Column<C, T, impl ColumnMarker>) -> BoxFuture<'_, Result<()>>
     where
         R: IntoAggregate<M>,
         C: QueryTable<R::Related>,
@@ -1447,7 +1480,7 @@ pub struct OfMany {
 
 impl OfMany {
     /// The row with the largest value of `column`.
-    pub const fn max<N, T>(column: Column<N, T>) -> Self {
+    pub const fn max<N, T>(column: Column<N, T, impl ColumnMarker>) -> Self {
         Self {
             column: column.name(),
             direction: Direction::Desc,
@@ -1455,7 +1488,7 @@ impl OfMany {
     }
 
     /// The row with the smallest value of `column`.
-    pub const fn min<N, T>(column: Column<N, T>) -> Self {
+    pub const fn min<N, T>(column: Column<N, T, impl ColumnMarker>) -> Self {
         Self {
             column: column.name(),
             direction: Direction::Asc,
@@ -1663,7 +1696,7 @@ impl<P: Model, N: Model, K, S> Definition<P, N, K, S> {
         name: &'static str,
         local: &'static str,
         parent_key: fn(&P) -> Option<&K>,
-        foreign: Column<N, F>,
+        foreign: Column<N, F, impl ColumnMarker>,
         field: fn(&mut P) -> &mut S,
     ) -> Self
     where
@@ -1728,7 +1761,7 @@ impl<P: Model, N: Model, K, S> Definition<P, N, K, S> {
         name: &'static str,
         foreign: &'static str,
         parent_key: fn(&P) -> Option<&K>,
-        owner: Column<N, K>,
+        owner: Column<N, K, impl ColumnMarker>,
         field: fn(&mut P) -> &mut S,
         set: SetParent<P, N>,
     ) -> Self {
@@ -1978,7 +2011,7 @@ where
             let alias = reserved_alias();
             let on = col(format!("{alias}.{PARTITION}")).eq(self.through_column())
                 & col(format!("{alias}.{EXTREME}")).eq(target_key);
-            return query.join(sub(picked, &alias), on);
+            return query.join_unchecked(sub(picked, &alias), on);
         }
 
         let Candidates {
@@ -2011,7 +2044,7 @@ where
         let mut first = ranked.wrapped(RANKED).filter(col(format!("{RANKED}.{ROW}")).eq(1));
         first.select.columns = vec![col(format!("{RANKED}.{}", N::META.key.name())).into()];
 
-        query.filter(target_key.is_in(first))
+        query.filter_unchecked(target_key.is_in(first))
     }
 
     /// Returns the related rows that `of_many` picks from, under aliases so they don't clash with
@@ -2499,7 +2532,7 @@ where
 /// `parent_column`, a column of the outer query's `parent_table`, as a correlated `exists`
 /// subquery.
 pub(super) fn correlated<N>(query: Builder<N>, through: Expr, parent_table: &str, parent_column: Expr) -> Condition {
-    exists(correlate(query, through, parent_table, parent_column))
+    exists_unchecked(correlate(query, through, parent_table, parent_column))
 }
 
 /// Returns the rows of `query` whose `through` column holds `parent_column`, a column of the
@@ -2520,7 +2553,7 @@ fn correlate<N>(mut query: Builder<N>, mut through: Expr, parent_table: &str, pa
         query.select.from = Source::from(format!("{parent_table} as {alias}"));
     }
 
-    query.filter(through.eq(parent_column))
+    query.filter_unchecked(through.eq(parent_column))
 }
 
 /// Returns the rows of `query` whose `through` column holds one of `keys`, each with that key and
@@ -2578,7 +2611,7 @@ fn ranked<N: Model>(mut query: Builder, through: Expr) -> Builder {
     let offset = query.select.offset.take().unwrap_or(0);
     let mut order = std::mem::take(&mut query.select.order_by);
     if order.is_empty() {
-        order.push(N::META.key.asc());
+        order.push(N::META.key.asc().unchecked());
     }
     query.select.columns.push(row_number(vec![through], order).alias(ROW));
 

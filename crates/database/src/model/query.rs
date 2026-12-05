@@ -11,9 +11,10 @@ use futures_util::stream::BoxStream;
 use super::relation::load_all;
 use super::{Column, ComparableTo, InlineColumn, Loader, Model, ModelNotFound, QueryTable, Timestamps};
 use crate::Result;
+use crate::db::ColumnIn;
+use crate::db::typed::{ColumnMarker, Grouped, Groups, RowOf};
 use crate::db::{
-    AnyRow, Builder, ColumnName, Condition, Decode, Expr, ExprKind, IntoColumn, IntoExpr, MultipleRecordsFound,
-    RecordNotFound, col,
+    AnyRow, Builder, ColumnName, Condition, Decode, Expr, ExprKind, IntoExpr, MultipleRecordsFound, RecordNotFound, col,
 };
 use crate::db::{On, Source, read};
 use crate::pagination::{CursorPaginator, Paginate, Paginator, SimplePaginator};
@@ -160,7 +161,7 @@ fn select_joined_orders<M: Model>(query: &mut Builder<M>) {
 
 /// Returns the condition that matches the row with `key`.
 pub fn key_is<M: Model>(key: impl IntoExpr) -> Condition {
-    M::META.key.expr().eq(key)
+    M::META.key.__expr().eq(key)
 }
 
 /// Returns the error for a lookup of `key` that matched no row.
@@ -172,7 +173,7 @@ pub(crate) fn missing<M: Model>(key: &impl ComparableTo<M::Key>) -> ModelNotFoun
 }
 
 /// Methods that run the query and read its rows into the query's model.
-impl<M: Model> Builder<M> {
+impl<M: Model, S> Builder<M, S> {
     /// Runs the query and returns every matching model.
     ///
     /// ```no_run
@@ -188,9 +189,9 @@ impl<M: Model> Builder<M> {
     /// Returns an error when the connection can't be resolved, the query fails, or a row
     /// can't be read into the model.
     #[track_caller]
-    pub fn get(&self) -> impl Future<Output = Result<Vec<M>>> + Send + use<M> {
+    pub fn get(&self) -> impl Future<Output = Result<Vec<M>>> + Send + use<M, S> {
         let location = self.call_site();
-        let query = self.clone();
+        let query: Builder<M> = self.clone().restated();
         async move {
             let prepared = prepared_rows(&query, location)?;
             let (rows, reader) = prepared.rows.rows().await?;
@@ -223,7 +224,7 @@ impl<M: Model> Builder<M> {
     /// can't be read into the model.
     #[track_caller]
     pub fn paginate(&self, per_page: u64) -> Paginate<Paginator<M>> {
-        let query = self.clone().called_at(self.call_site());
+        let query: Builder<M> = self.clone().called_at(self.call_site()).restated();
         crate::pagination::paginate(query, per_page, |page| Box::pin(page.get()))
     }
 
@@ -239,7 +240,7 @@ impl<M: Model> Builder<M> {
     /// can't be read into the model.
     #[track_caller]
     pub fn simple_paginate(&self, per_page: u64) -> Paginate<SimplePaginator<M>> {
-        let query = self.clone().called_at(self.call_site());
+        let query: Builder<M> = self.clone().called_at(self.call_site()).restated();
         crate::pagination::simple_paginate(query, per_page, |page| Box::pin(page.get()))
     }
 
@@ -281,9 +282,9 @@ impl<M: Model> Builder<M> {
     #[track_caller]
     pub fn cursor_paginate(&self, per_page: u64) -> Paginate<CursorPaginator<M>> {
         let location = self.call_site();
-        let mut query = self.clone().called_at(location);
+        let mut query: Builder<M> = self.clone().called_at(location).restated();
         if query.select.order_by.is_empty() {
-            query.select.order_by.push(M::META.key.asc());
+            query.select.order_by.push(M::META.key.asc().unchecked());
         }
         select_joined_orders::<M>(&mut query);
         let connection = query.connection_name();
@@ -319,16 +320,16 @@ impl<M: Model> Builder<M> {
     /// Returns an error when the connection can't be resolved, the query fails, or a row
     /// can't be read into the model.
     #[track_caller]
-    pub fn first(&self) -> impl Future<Output = Result<Option<M>>> + Send + use<M> {
+    pub fn first(&self) -> impl Future<Output = Result<Option<M>>> + Send + use<M, S> {
         let location = self.call_site();
-        first_model(self.clone(), location)
+        first_model(self.clone().restated(), location)
     }
 
     /// [`Self::first`], taking this query instead of copying it.
     #[track_caller]
-    fn into_first(self) -> impl Future<Output = Result<Option<M>>> + Send + use<M> {
+    fn into_first(self) -> impl Future<Output = Result<Option<M>>> + Send + use<M, S> {
         let location = self.call_site();
-        first_model(self, location)
+        first_model(self.restated(), location)
     }
 
     /// Returns the first matching model, or an error when no row matches.
@@ -347,7 +348,7 @@ impl<M: Model> Builder<M> {
     /// an error when the connection can't be resolved, the query fails, or a row can't be read into
     /// the model.
     #[track_caller]
-    pub fn first_or_fail(&self) -> impl Future<Output = Result<M>> + Send + use<M> {
+    pub fn first_or_fail(&self) -> impl Future<Output = Result<M>> + Send + use<M, S> {
         let location = self.call_site();
         let first = self.first();
         async move {
@@ -375,7 +376,10 @@ impl<M: Model> Builder<M> {
     /// Returns an error when the connection can't be resolved, the query fails, or a row
     /// can't be read into the model.
     #[track_caller]
-    pub fn find<K: ComparableTo<M::Key>>(&self, key: K) -> impl Future<Output = Result<Option<M>>> + Send + use<M, K> {
+    pub fn find<K: ComparableTo<M::Key>>(
+        &self,
+        key: K,
+    ) -> impl Future<Output = Result<Option<M>>> + Send + use<M, S, K> {
         self.clone().filter(key_is::<M>(key)).into_first()
     }
 
@@ -387,7 +391,10 @@ impl<M: Model> Builder<M> {
     /// returns an error when the connection can't be resolved, the query fails, or a row can't be
     /// read into the model.
     #[track_caller]
-    pub fn find_or_fail<K: ComparableTo<M::Key>>(&self, key: K) -> impl Future<Output = Result<M>> + Send + use<M, K> {
+    pub fn find_or_fail<K: ComparableTo<M::Key>>(
+        &self,
+        key: K,
+    ) -> impl Future<Output = Result<M>> + Send + use<M, S, K> {
         let location = Location::caller();
         let missing = missing::<M>(&key);
         let found = self.find(key);
@@ -404,9 +411,9 @@ impl<M: Model> Builder<M> {
     pub fn find_many<K: IntoIterator<Item: Borrow<M::Key> + IntoExpr>>(
         &self,
         keys: K,
-    ) -> impl Future<Output = Result<Vec<M>>> + Send + use<M, K> {
+    ) -> impl Future<Output = Result<Vec<M>>> + Send + use<M, S, K> {
         let keys: Vec<_> = keys.into_iter().map(IntoExpr::into_expr).collect();
-        self.clone().filter(M::META.key.expr().is_in(keys)).get()
+        self.clone().filter(M::META.key.__expr().is_in(keys)).get()
     }
 
     /// Returns one column of every matching row, as the column's type.
@@ -431,7 +438,7 @@ impl<M: Model> Builder<M> {
     #[track_caller]
     pub fn pluck<C: QueryTable<M>, T: Decode + Send + 'static>(
         &self,
-        column: Column<C, T>,
+        column: Column<C, T, impl ColumnMarker>,
     ) -> BoxFuture<'static, Result<Vec<T>>> {
         self.retyped::<()>().pluck(column)
     }
@@ -457,7 +464,7 @@ impl<M: Model> Builder<M> {
     #[track_caller]
     pub fn value<C: QueryTable<M>, T: Decode + Send + 'static>(
         &self,
-        column: Column<C, T>,
+        column: Column<C, T, impl ColumnMarker>,
     ) -> BoxFuture<'static, Result<Option<T>>> {
         let values = self.clone().limit(1).pluck(column);
         Box::pin(async move { Ok(values.await?.into_iter().next()) })
@@ -472,9 +479,9 @@ impl<M: Model> Builder<M> {
     /// responds with a `500`, when several rows match. It also returns an error when the
     /// connection can't be resolved, the query fails, or a row can't be read into the model.
     #[track_caller]
-    pub fn sole(&self) -> impl Future<Output = Result<M>> + Send + use<M> {
+    pub fn sole(&self) -> impl Future<Output = Result<M>> + Send + use<M, S> {
         let location = self.call_site();
-        let query = self.clone();
+        let query: Builder<M> = self.clone().restated();
         async move {
             let mut prepared = prepared_rows(&query, location)?;
             let limit = prepared.rows.select.limit.map_or(2, |existing| existing.min(2));
@@ -503,7 +510,7 @@ impl<M: Model> Builder<M> {
     /// let popular = Post::query().filter(Post::votes.gt(average)).get().await?;
     /// # Ok(()) }
     /// ```
-    pub fn select_column(self, column: impl IntoColumn) -> Builder {
+    pub fn select_column(self, column: impl ColumnIn<M>) -> Builder {
         self.retyped::<()>().select([column.into_column()])
     }
 
@@ -511,7 +518,7 @@ impl<M: Model> Builder<M> {
     ///
     /// The query selects the model's own columns, unless it selects others, and the columns that
     /// its loaders match by.
-    pub(super) fn model_rows(&self) -> Builder {
+    pub(crate) fn model_rows(&self) -> Builder {
         with_model_columns::<M>(self.retyped::<()>())
     }
 }
@@ -596,7 +603,65 @@ fn with_model_columns<M: Model>(mut query: Builder) -> Builder {
     query
 }
 
-impl<M: Model> Builder<M> {
+impl<M: Model, S, GL> Builder<M, S, Grouped<GL>> {
+    /// The query as one that returns its models, which a query grouped by its model's key does.
+    #[track_caller]
+    fn models<I>(&self) -> Builder<M, S>
+    where
+        GL: Groups<RowOf<M>, I>,
+    {
+        self.clone().called_at(self.call_site()).restated()
+    }
+
+    /// Runs the query and returns every matching model. The query groups by its model's key,
+    /// which keeps one row for each model.
+    ///
+    /// ```compile_fail
+    /// # use laravel::model::model;
+    /// # #[model] pub struct Post { pub id: i64, pub user_id: i64 }
+    /// # async fn example() -> laravel::Result<()> {
+    /// let posts = Post::query().group_by(Post::user_id).get().await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the connection can't be resolved, the query fails, or a row
+    /// can't be read into the model.
+    #[track_caller]
+    pub fn get<I>(&self) -> impl Future<Output = Result<Vec<M>>> + Send + use<M, S, GL, I>
+    where
+        GL: Groups<RowOf<M>, I>,
+    {
+        self.models().get()
+    }
+
+    /// Runs the query and returns the first matching model, or `None` when no row matches.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the connection can't be resolved, the query fails, or the row
+    /// can't be read into the model.
+    #[track_caller]
+    pub fn first<I>(&self) -> impl Future<Output = Result<Option<M>>> + Send + use<M, S, GL, I>
+    where
+        GL: Groups<RowOf<M>, I>,
+    {
+        self.models().first()
+    }
+
+    /// Counts the matching models, then fetches the requested page of `per_page` models, as
+    /// [`paginate`](Builder::paginate) does for a query without `group_by`.
+    #[track_caller]
+    pub fn paginate<I>(&self, per_page: u64) -> Paginate<Paginator<M>>
+    where
+        GL: Groups<RowOf<M>, I>,
+    {
+        self.models().paginate(per_page)
+    }
+}
+
+impl<M: Model, S> Builder<M, S> {
     /// Streams the matching models from one query, without loading them all into memory.
     ///
     /// # Errors
@@ -653,7 +718,7 @@ impl<M: Model> Builder<M> {
     /// integer.
     #[track_caller]
     pub fn chunk_by_id(&self, size: u64) -> BoxStream<'static, Result<Vec<M>>> {
-        self.loading(self.model_rows().chunk_by_id::<M>(size, M::META.key.expr()))
+        self.loading(self.model_rows().chunk_by_id::<M>(size, M::META.key.__expr()))
     }
 
     /// Streams pages of `size` models like [`Self::chunk_by_id`], but from the largest key down, so
@@ -664,7 +729,7 @@ impl<M: Model> Builder<M> {
     /// Returns the same errors as [`Self::chunk_by_id`].
     #[track_caller]
     pub fn chunk_by_id_desc(&self, size: u64) -> BoxStream<'static, Result<Vec<M>>> {
-        self.loading(self.model_rows().chunk_by_id::<M>(size, M::META.key.expr().desc()))
+        self.loading(self.model_rows().chunk_by_id::<M>(size, M::META.key.__expr().desc()))
     }
 
     /// Streams models one at a time, fetched in pages of `size` like [`Self::chunk_by_id`].

@@ -542,7 +542,7 @@ pub(crate) mod database {
         {
             query = query.order_by(relevance);
         }
-        query = query.order_by(M::META.key.expr().desc());
+        query = query.order_by(M::META.key.__expr().desc());
         if let Some(limit) = search.limit {
             query = query.offset(search.offset).limit(limit);
         }
@@ -577,7 +577,7 @@ pub(crate) mod database {
                 vector,
                 min_similarity,
             )
-            .order_by(M::META.key.expr().desc());
+            .order_by(M::META.key.__expr().desc());
         if let Some(limit) = search.limit {
             query = query.offset(search.offset).limit(limit);
         }

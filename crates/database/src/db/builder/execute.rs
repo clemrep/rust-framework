@@ -14,7 +14,7 @@ use super::expr::{
     Aggregate, ColumnName, ColumnRef, Direction, Expr, ExprKind, IntoColumn, IntoExpr, Order, Selection, Source,
     SourceKind, Values, col,
 };
-use super::{Builder, Select};
+use super::{Builder, ColumnIn, Select};
 use crate::Result;
 use crate::db::identifier::push_quoted;
 use crate::db::sqlx::AssertSqlSafe;
@@ -297,7 +297,7 @@ impl Builder {
     }
 }
 
-impl<M> Builder<M> {
+impl<M, S, Mo, Se> Builder<M, S, Mo, Se> {
     /// Locate a qualified paging key without adding columns to the rows passed to `FromRow`.
     pub(crate) fn page_key_position(&self, key: &Expr) -> BoxFuture<'static, Result<Option<usize>>> {
         let ExprKind::Column(key) = &key.0 else {
@@ -340,7 +340,7 @@ impl<M> Builder<M> {
     /// # Errors
     /// Fails when the query's connection can't be resolved or when the query fails.
     #[track_caller]
-    pub fn exists(&self) -> impl Future<Output = Result<bool>> + use<M> {
+    pub fn exists(&self) -> impl Future<Output = Result<bool>> + use<M, S, Mo, Se> {
         let mut query = self.select.clone();
         query.order_by.clear();
         // A grouped `select *` names ungrouped columns, which PostgreSQL and MySQL reject...
@@ -357,7 +357,7 @@ impl<M> Builder<M> {
     /// # Errors
     /// Fails when the query's connection can't be resolved or when the query fails.
     #[track_caller]
-    pub fn count(&self) -> impl Future<Output = Result<u64>> + use<M> {
+    pub fn count(&self) -> impl Future<Output = Result<u64>> + use<M, S, Mo, Se> {
         let query = self.aggregate(Aggregate::Count, col("*"));
         async move { Ok(query.await?.scalar::<u64>().await?.unwrap_or(0)) }
     }
@@ -368,7 +368,7 @@ impl<M> Builder<M> {
     /// Fails when the query's connection can't be resolved, when the query fails, or when the value
     /// doesn't decode into `T`.
     #[track_caller]
-    pub fn min<T: Decode + Send + 'static>(&self, column: impl IntoColumn) -> BoxFuture<'static, Result<Option<T>>> {
+    pub fn min<T: Decode + Send + 'static>(&self, column: impl ColumnIn<M>) -> BoxFuture<'static, Result<Option<T>>> {
         self.aggregate_value(Aggregate::Min, column.into_column())
     }
 
@@ -378,7 +378,7 @@ impl<M> Builder<M> {
     /// Fails when the query's connection can't be resolved, when the query fails, or when the value
     /// doesn't decode into `T`.
     #[track_caller]
-    pub fn max<T: Decode + Send + 'static>(&self, column: impl IntoColumn) -> BoxFuture<'static, Result<Option<T>>> {
+    pub fn max<T: Decode + Send + 'static>(&self, column: impl ColumnIn<M>) -> BoxFuture<'static, Result<Option<T>>> {
         self.aggregate_value(Aggregate::Max, column.into_column())
     }
 
@@ -403,7 +403,7 @@ impl<M> Builder<M> {
     /// Fails when the query's connection can't be resolved, when the query fails, or when the value
     /// doesn't decode into `T`.
     #[track_caller]
-    pub fn sum<T: Decode + Send + 'static>(&self, column: impl IntoColumn) -> BoxFuture<'static, Result<Option<T>>> {
+    pub fn sum<T: Decode + Send + 'static>(&self, column: impl ColumnIn<M>) -> BoxFuture<'static, Result<Option<T>>> {
         self.aggregate_value(Aggregate::Sum, column.into_column())
     }
 
@@ -418,7 +418,7 @@ impl<M> Builder<M> {
     /// # Errors
     /// Fails when the query's connection can't be resolved or when the query fails.
     #[track_caller]
-    pub fn avg(&self, column: impl IntoColumn) -> BoxFuture<'static, Result<Option<f64>>> {
+    pub fn avg(&self, column: impl ColumnIn<M>) -> BoxFuture<'static, Result<Option<f64>>> {
         self.aggregate_value(Aggregate::Avg, column.into_column())
     }
 
@@ -798,6 +798,9 @@ impl Builder {
     /// # Ok(()) }
     /// ```
     ///
+    /// A `db::select_as!` selection lists its fields in the order of their names, so `columns` names
+    /// them in that order.
+    ///
     /// # Errors
     /// Fails when a column isn't a plain column name or when the query fails.
     #[track_caller]
@@ -913,11 +916,14 @@ impl Builder {
     }
 }
 
-impl<M> Builder<M> {
+impl<M, S, Mo, Se> Builder<M, S, Mo, Se> {
     /// Insert one row and return it as the database stored it, with its defaults and generated key.
     /// Only a driver that [returns inserted rows](Driver::returns_inserted_rows) can.
     #[track_caller]
-    pub(crate) fn insert_returning(&self, row: &Values) -> impl Future<Output = Result<(AnyRow, RowReader)>> + use<M> {
+    pub(crate) fn insert_returning(
+        &self,
+        row: &Values,
+    ) -> impl Future<Output = Result<(AnyRow, RowReader)>> + use<M, S, Mo, Se> {
         let location = Location::caller();
         let query = self.prepare(Statement::Insert {
             table: &self.select.from,
@@ -937,7 +943,7 @@ impl<M> Builder<M> {
 
     /// Run the query and return every row, with what maps them.
     #[track_caller]
-    pub(crate) fn rows(&self) -> impl Future<Output = Result<(Vec<AnyRow>, RowReader)>> + use<M> {
+    pub(crate) fn rows(&self) -> impl Future<Output = Result<(Vec<AnyRow>, RowReader)>> + use<M, S, Mo, Se> {
         let query = self.prepare(Statement::Select(&self.select));
         let reader = query.row_reader();
         async move { Ok((query.select().await?, reader)) }
@@ -945,7 +951,7 @@ impl<M> Builder<M> {
 
     /// Run the query and return its first row, with what maps it.
     #[track_caller]
-    pub(crate) fn first_row(mut self) -> impl Future<Output = Result<Option<(AnyRow, RowReader)>>> + use<M> {
+    pub(crate) fn first_row(mut self) -> impl Future<Output = Result<Option<(AnyRow, RowReader)>>> + use<M, S, Mo, Se> {
         self.select.limit = Some(1);
         let query = self.prepare(Statement::Select(&self.select));
         let reader = query.row_reader();
@@ -955,7 +961,7 @@ impl<M> Builder<M> {
     /// Update matching rows with `values`, and a model query's `updated_at` unless `values` sets
     /// it, and return how many changed.
     #[track_caller]
-    pub(crate) fn update_rows(&self, mut values: Values) -> impl Future<Output = Result<u64>> + use<M> {
+    pub(crate) fn update_rows(&self, mut values: Values) -> impl Future<Output = Result<u64>> + use<M, S, Mo, Se> {
         self.timestamps.updating(&mut values);
         let query = self.prepare(Statement::Update {
             query: &self.select,
@@ -971,7 +977,7 @@ impl<M> Builder<M> {
     pub(super) fn update_returning_first<T: FromRow>(
         &self,
         mut values: Values,
-    ) -> impl Future<Output = Result<Option<T>>> + use<M, T> {
+    ) -> impl Future<Output = Result<Option<T>>> + use<M, S, Mo, Se, T> {
         self.timestamps.updating(&mut values);
         let query = self.prepare(Statement::Update {
             query: &self.select,
@@ -983,7 +989,7 @@ impl<M> Builder<M> {
 
     /// Delete matching rows and return how many were deleted.
     #[track_caller]
-    pub(crate) fn delete_rows(&self) -> impl Future<Output = Result<u64>> + use<M> {
+    pub(crate) fn delete_rows(&self) -> impl Future<Output = Result<u64>> + use<M, S, Mo, Se> {
         let query = self.prepare(Statement::Delete(&self.select));
         async move { query.delete().await }
     }
@@ -997,7 +1003,7 @@ impl<M> Builder<M> {
     /// an order, a limit, or an offset, or when the query fails. On SQLite, also fails when the
     /// transaction cannot start or a transaction guard rejects it.
     #[track_caller]
-    pub fn truncate(&self) -> impl Future<Output = Result<()>> + use<M> {
+    pub fn truncate(&self) -> impl Future<Output = Result<()>> + use<M, S, Mo, Se> {
         let execution = self.execution();
         let query = self.select.clone();
         async move {
@@ -1128,7 +1134,7 @@ impl<M> Builder<M> {
         &self,
         aggregate: Aggregate,
         mut expr: Expr,
-    ) -> impl Future<Output = Result<AnyQuery<'static>>> + 'static + use<M> {
+    ) -> impl Future<Output = Result<AnyQuery<'static>>> + 'static + use<M, S, Mo, Se> {
         let mut query = self.select.clone();
         let execution = self.execution();
         let model_table = self.model_table;

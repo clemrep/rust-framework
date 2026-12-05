@@ -815,12 +815,17 @@ async fn with_exists_max_and_min_use_correlated_subqueries_without_grouping_prim
             assert_eq!(sql.len(), 1, "self-relation aggregates inline into 1 query: {sql:#?}");
             assert!(!sql[0].contains("group by"), "{sql:#?}");
 
-            // Chaining a grouped aggregate followed by an inlineable aggregate on the same slot
-            // keeps last-call-wins semantics instead of letting the grouped query overwrite it.
+            // Chaining an aggregate that can't be inlined, because its query joins, followed by an
+            // inlineable aggregate on the same slot keeps last-call-wins semantics instead of
+            // letting the joined query overwrite it.
             let (users, sql) = statements(async || {
                 User::query()
                     .with_max(
-                        User::posts.query(|posts| posts.group_by([Post::user_id]).filter(Post::votes.eq(10))),
+                        User::posts.query(|posts| {
+                            posts
+                                .join("users", db::col("users.id").eq(db::col("posts.user_id")))
+                                .filter(Post::votes.eq(10))
+                        }),
                         Post::votes,
                     )
                     .with_max(User::posts, Post::votes)

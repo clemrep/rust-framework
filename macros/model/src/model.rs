@@ -450,7 +450,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             #vis fn #method<__LaravelRelation, __LaravelTable, __LaravelValue>(
                 &mut self,
                 relation: __LaravelRelation,
-                column: ::laravel::model::Column<__LaravelTable, __LaravelValue>,
+                column: ::laravel::model::Column<__LaravelTable, __LaravelValue, impl ::laravel::db::typed::ColumnMarker>,
             ) -> #loading
             where
                 __LaravelRelation: ::laravel::model::IntoAggregate<Self>,
@@ -505,6 +505,22 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
                 #field => (&#route_field::Field(Self::#ident)).param(#field, self),
             }
         });
+    let column_names = format_ident!("__{snake}_columns");
+    let named: Vec<_> = columns.iter().map(|column| &column.ident).collect();
+    // Grouping by the key makes every column of the table readable.
+    let group_names = columns.iter().map(|column| {
+        let ident = &column.ident;
+        let group = if *ident == *key_ident {
+            quote!(::laravel::db::typed::RowOf<#name>)
+        } else {
+            quote!(::laravel::db::typed::Col<#name, #column_names::#ident>)
+        };
+        quote! {
+            impl ::laravel::db::typed::GroupName<#name> for #column_names::#ident {
+                type Group = #group;
+            }
+        }
+    });
     let constants = columns.iter().map(|Column { ident, ty, name, .. }| {
         let lint = ident.unraw().to_string().chars().any(char::is_lowercase).then(
             || quote!(#[expect(non_upper_case_globals, reason = "a column's constant is named after its field")]),
@@ -513,7 +529,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
         quote_spanned! {ty.span()=>
             #[doc = #doc]
             #lint
-            #vis const #ident: ::laravel::model::Column<Self, #ty> =
+            #vis const #ident: ::laravel::model::Column<Self, #ty, #column_names::#ident> =
                 ::laravel::model::Column::__new(
                     #table,
                     #name,
@@ -580,7 +596,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
                 table: #table,
                 morph: #morph,
                 connection: #connection,
-                key: Self::#key_ident,
+                key: Self::#key_ident.__unnamed(),
                 route_key: #route_key_name,
                 columns: #fields_meta,
                 created_at: #created_at,
@@ -623,6 +639,22 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
         #search
 
         #(#markers)*
+
+        /// The types that name this model's columns, so that a query knows which column it groups by.
+        #[doc(hidden)]
+        #[allow(non_camel_case_types, unreachable_pub, reason = "each type is named after its field")]
+        #vis mod #column_names {
+            #(
+                #[derive(Debug)]
+                pub struct #named;
+
+                impl ::laravel::db::typed::ColumnMarker for #named {}
+            )*
+        }
+
+        #(#group_names)*
+
+        impl ::laravel::db::typed::TableFacts for #name {}
 
         #(#into_keys)*
 
@@ -688,8 +720,8 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
 
             /// Find the first row that meets `condition`, or return `None` when no row does.
             #[track_caller]
-            #vis fn first_where(
-                condition: impl ::laravel::db::IntoCondition,
+            #vis fn first_where<__LaravelIndex>(
+                condition: impl ::laravel::db::Filter<Self, ::laravel::db::typed::Own<Self>, __LaravelIndex>,
             ) -> #future<Output = #result<::core::option::Option<Self>>> + #send {
                 Self::query().filter(condition).first()
             }
@@ -730,8 +762,8 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             /// row. Inside a transaction, the insert runs in a savepoint, so the violation doesn't end the
             /// transaction. `found_or_created()` reports whether this call inserted the row.
             #[track_caller]
-            #vis fn first_or_create(
-                condition: impl ::laravel::db::IntoCondition,
+            #vis fn first_or_create<__LaravelIndex>(
+                condition: impl ::laravel::db::Filter<Self, ::laravel::db::typed::Own<Self>, __LaravelIndex>,
                 values: impl ::laravel::model::IntoCreate<Self>,
             ) -> ::laravel::model::FindOrCreate<Self> {
                 ::laravel::model::__first_or_create(condition, values)
@@ -746,8 +778,8 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             /// related models, it returns the database error rather than update the row.
             /// `found_or_created()` reports whether this call inserted the row.
             #[track_caller]
-            #vis fn update_or_create(
-                condition: impl ::laravel::db::IntoCondition,
+            #vis fn update_or_create<__LaravelIndex>(
+                condition: impl ::laravel::db::Filter<Self, ::laravel::db::typed::Own<Self>, __LaravelIndex>,
                 values: impl ::laravel::model::IntoCreate<Self>,
             ) -> ::laravel::model::FindOrCreate<Self> {
                 ::laravel::model::__update_or_create(condition, values)
@@ -794,7 +826,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             /// Start an update that adds `amount` to `column`, as `column = column + amount`, in both the
             /// database and this model.
             #[track_caller]
-            #vis fn increment<T>(&mut self, column: ::laravel::model::Column<Self, T>, amount: T) -> #update_builder<'_>
+            #vis fn increment<T>(&mut self, column: ::laravel::model::Column<Self, T, impl ::laravel::db::typed::ColumnMarker>, amount: T) -> #update_builder<'_>
             where
                 T: ::core::ops::Add<Output = T> + ::laravel::db::IntoExpr + ::core::clone::Clone + #send
                     + ::core::marker::Sync + 'static,
@@ -805,7 +837,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             /// Start an update that subtracts `amount` from `column`, as `column = column - amount`, in
             /// both the database and this model.
             #[track_caller]
-            #vis fn decrement<T>(&mut self, column: ::laravel::model::Column<Self, T>, amount: T) -> #update_builder<'_>
+            #vis fn decrement<T>(&mut self, column: ::laravel::model::Column<Self, T, impl ::laravel::db::typed::ColumnMarker>, amount: T) -> #update_builder<'_>
             where
                 T: ::core::ops::Sub<Output = T> + ::laravel::db::IntoExpr + ::core::clone::Clone + #send
                     + ::core::marker::Sync + 'static,
@@ -1254,7 +1286,7 @@ fn builders(
 
             /// Add `amount` to `column`, as `column = column + amount` in the database, and to the
             /// model, after the other columns are set.
-            #vis fn increment<T>(self, column: #model::Column<#name, T>, amount: T) -> Self
+            #vis fn increment<T>(self, column: #model::Column<#name, T, impl ::laravel::db::typed::ColumnMarker>, amount: T) -> Self
             where
                 T: ::core::ops::Add<Output = T> + ::laravel::db::IntoExpr + ::core::clone::Clone
                     + ::core::marker::Send + ::core::marker::Sync + 'static,
@@ -1264,7 +1296,7 @@ fn builders(
 
             /// Subtract `amount` from `column`, as `column = column - amount` in the database, and
             /// from the model, after the other columns are set.
-            #vis fn decrement<T>(self, column: #model::Column<#name, T>, amount: T) -> Self
+            #vis fn decrement<T>(self, column: #model::Column<#name, T, impl ::laravel::db::typed::ColumnMarker>, amount: T) -> Self
             where
                 T: ::core::ops::Sub<Output = T> + ::laravel::db::IntoExpr + ::core::clone::Clone
                     + ::core::marker::Send + ::core::marker::Sync + 'static,
@@ -1303,7 +1335,7 @@ fn builders(
             }
 
             /// Add `amount` to `column`, as `column = column + amount`, unless a setter sets it.
-            #vis fn increment<T>(self, column: #model::Column<#name, T>, amount: T) -> Self
+            #vis fn increment<T>(self, column: #model::Column<#name, T, impl ::laravel::db::typed::ColumnMarker>, amount: T) -> Self
             where
                 T: ::core::ops::Add<Output = T> + ::laravel::db::IntoExpr,
             {
@@ -1311,7 +1343,7 @@ fn builders(
             }
 
             /// Subtract `amount` from `column`, as `column = column - amount`, unless a setter sets it.
-            #vis fn decrement<T>(self, column: #model::Column<#name, T>, amount: T) -> Self
+            #vis fn decrement<T>(self, column: #model::Column<#name, T, impl ::laravel::db::typed::ColumnMarker>, amount: T) -> Self
             where
                 T: ::core::ops::Sub<Output = T> + ::laravel::db::IntoExpr,
             {

@@ -595,9 +595,9 @@ mod query {
         if let Some(cursor) = cursor {
             let after = after(orders, cursor, &direction);
             query = if query.select.group_by.is_empty() {
-                query.filter(after)
+                query.filter_unchecked(after)
             } else {
-                query.having(after)
+                query.having_unchecked(after)
             };
         }
         query.select.order_by = orders

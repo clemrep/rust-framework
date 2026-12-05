@@ -9,6 +9,59 @@ When upgrading across multiple versions, apply each version section between your
 <a name="unreleased"></a>
 ## Unreleased
 
+### Breaking API changes
+
+#### Model queries check their typed columns
+
+A model query now checks its typed columns when it compiles: every column must belong to the query's model or to a model the query joined, aggregates and grouped columns must agree, and a selection gives the rows their types. The [models guide](models.md#what-the-compiler-checks) lists the checks. A query that filters, orders, and limits one model compiles unchanged, and one that groups may not, as described below. So do `db::table` queries, columns named by strings, `col(..)`, and `db::raw!`, which are not checked.
+
+**What to search for:** `Condition` as the type of a scope or of a helper that compares typed columns, `.join("` or `.left_join("` followed by another model's typed columns, `db::exists(` around a model query, `RelationCount`, and `.group_by(` on a model query.
+
+```rust
+// Before
+impl Post {
+    fn popular() -> Condition {
+        Post::votes.gt(100)
+    }
+}
+
+let comments = Comment::query()
+    .join("posts", col("posts.id").eq(Comment::post_id))
+    .filter(Post::featured.eq(true));
+```
+
+```rust
+// After
+impl Post {
+    fn popular() -> Predicate<Post> {
+        Post::votes.gt(100)
+    }
+}
+
+let comments = Comment::query()
+    .join(Post::query(), Post::id.eq(Comment::post_id))
+    .filter(Post::featured.eq(true));
+```
+
+Make these changes where your application does the following:
+
+- **Names `db::Condition` for a condition built from typed columns.** A typed column's comparison now returns `db::Predicate<Model>`. Change the return type of scopes, and of closures and variables that name the type, from `Condition` to `Predicate<Post>`. A condition that compares two columns with each other needs `.scoped()` to take that type. To keep an untyped `Condition`, call `.unchecked()`.
+- **Joins a table by name, then reads its typed columns.** A table named by a string adds no model to the query. Join the model's query instead, as above.
+- **Combines conditions on two different models with `&` or `|`.** Use `.and(..)` or `.or(..)`, as in `Post::popular().and(User::country.eq("FR"))`.
+- **Collects typed and untyped conditions in one array.** The items must share a type: conditions on one model do, once `.scoped()` gives a comparison of two columns that type, and `.unchecked()` turns a typed condition into a `Condition` for a list that mixes both.
+- **Passes a condition on another model to `has_where`, `doesnt_have_where`, `exists_where`, or `count_where`.** The condition must read the related model, or the model that a through relationship goes through.
+- **Names `model::RelationCount`.** The type is now `RelationCount<Model>`, where the model is the one that has the relationship, and its comparisons return `Predicate<Model>`.
+- **Names `db::Builder<Post>` for the query of a through relationship.** The relation method now returns `Builder<Deployment, Tables![Deployment, Environment]>`, a query that also reads the intermediate model. Let the compiler infer the type, or name it with `laravel::db::typed::Tables`.
+- **Passes a model query to `db::exists` where a `Condition` is expected.** `db::exists` of a model query returns a typed condition. Call `.unchecked()` on it, or pass it to a model query's `filter` directly.
+- **Reads the outer query's typed columns in a subquery.** Name the outer model with `correlated`, as in `Order::query().correlated::<User>().filter(Order::user_id.eq(User::id))`.
+- **Calls `group_by` on a model query, then reads models.** The query returns models only when it groups by the model's primary key. Otherwise `select` the grouped columns and aggregates. A model query takes one `group_by`, and a typed `having` needs one. Its `group_by` takes a column, a tuple, an array, or a `Vec`, and no longer any iterator or a reference to an array. A query grouped by a column named by a string selects aggregates only. A relation's `query` closure, which loads models, doesn't group.
+- **Lists several typed columns in an array.** Each column constant now has a type of its own, so `[Post::votes, Post::views]` no longer compiles. `upsert` takes a tuple instead: `(Post::votes, Post::views)`. Elsewhere, such as `db::search` and a `db::table` query's `group_by`, name the columns with strings, as in `db::search(["title", "body"], ..)`.
+- **Names `model::Column<Post, i64>` as the type of a column constant.** The constant's type has a third parameter that names the column. Take `Column<Post, i64, impl laravel::db::typed::ColumnMarker>` instead.
+- **Uses `expr()`, `sum()`, `count()`, or another expression of a typed column as an untyped `Expr`.** They now return a typed expression, and `asc()` and `desc()` a typed ordering. A model query and `db::table`'s `select` and `order_by` take them as they are, and `alias(..)` still names one in a selection. Elsewhere, call `.unchecked()` to get the `Expr` or the `Order`, as in `Post::votes.expr().unchecked().gt(col("threshold"))`.
+- **Computes with the expressions of typed columns of two number types, or divides them.** `Post::votes.expr()`, `Post::votes.sum()`, and the like are now typed, and their arithmetic combines numbers of one type: `Post::votes.expr() + 1.5` no longer compiles for an `i64` column. Give one operand the type of the other, as in `Post::votes.read_as::<f64>() + 1.5`. Only whole numbers have a remainder, which is an `Option`, and a typed expression has no quotient: call `.unchecked()` on it and divide the untyped expression, as in `Post::votes.expr().unchecked() / 2`.
+- **Compares a relationship's count with a column or an expression.** `User::posts.count().ge(..)` takes a number.
+- **Passes `impl IntoCondition` to a model query's `filter` in a generic function.** Take `Predicate<Model>` for typed conditions, or `Condition` for untyped ones.
+
 ### Behavioral changes and optional cleanups
 
 - **Fallbacks handle only `GET` and `HEAD`.** Any other request to an unknown URI, such as a form posted to a page that doesn't exist, now gets a `404` without running the fallback or its middleware, so it no longer gets a `419` from `PreventRequestForgery`. If a fallback must accept other methods, such as one that forwards requests to another application, register it with `route.any("/{*path}", ..)` instead.

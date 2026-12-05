@@ -16,6 +16,7 @@ use super::aggregate::{Function, Numeric, Ordered};
 use super::join_row::JoinItem;
 use super::{Column, Model};
 use crate::Result;
+use crate::db::typed::ColumnMarker;
 
 /// A relation field type, which eager loading fills with the related models it found.
 #[doc(hidden)]
@@ -132,7 +133,7 @@ impl Aggregates {
     fn read<C, T, V: DeserializeOwned>(
         &self,
         function: Function,
-        column: Column<C, T>,
+        column: Column<C, T, impl ColumnMarker>,
         relation: &str,
         field: &str,
     ) -> V {
@@ -353,7 +354,7 @@ macro_rules! aggregate_readers {
         ///
         /// Panics when the query didn't sum the column.
         #[track_caller]
-        pub fn sum<C, V: Numeric>(&self, column: Column<C, V>) -> V::Sum
+        pub fn sum<C, V: Numeric>(&self, column: Column<C, V, impl ColumnMarker>) -> V::Sum
         where
             $model: Model,
             C: super::QueryTable<$model>,
@@ -369,7 +370,7 @@ macro_rules! aggregate_readers {
         ///
         /// Panics when the query didn't call `with_max` for the column.
         #[track_caller]
-        pub fn max<C, V: Ordered>(&self, column: Column<C, V>) -> Option<V::Value>
+        pub fn max<C, V: Ordered>(&self, column: Column<C, V, impl ColumnMarker>) -> Option<V::Value>
         where
             $model: Model,
             C: super::QueryTable<$model>,
@@ -385,7 +386,7 @@ macro_rules! aggregate_readers {
         ///
         /// Panics when the query didn't call `with_min` for the column.
         #[track_caller]
-        pub fn min<C, V: Ordered>(&self, column: Column<C, V>) -> Option<V::Value>
+        pub fn min<C, V: Ordered>(&self, column: Column<C, V, impl ColumnMarker>) -> Option<V::Value>
         where
             $model: Model,
             C: super::QueryTable<$model>,
@@ -401,7 +402,7 @@ macro_rules! aggregate_readers {
         ///
         /// Panics when the query didn't average the column.
         #[track_caller]
-        pub fn avg<C, V: Numeric>(&self, column: Column<C, V>) -> Option<f64>
+        pub fn avg<C, V: Numeric>(&self, column: Column<C, V, impl ColumnMarker>) -> Option<f64>
         where
             $model: Model,
             C: super::QueryTable<$model>,

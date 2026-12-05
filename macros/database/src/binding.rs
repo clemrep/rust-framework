@@ -21,6 +21,14 @@ pub(crate) fn expand_json(input: DeriveInput) -> TokenStream {
             }
         }
     };
+    let (implementation, types, constraints) = input.generics.split_for_impl();
+    let column_type = quote! {
+        impl #implementation ::laravel::model::ColumnType for #name #types #constraints {
+            type Kind = Self;
+            type Base = Self;
+            type Null = ::laravel::db::typed::No;
+        }
+    };
     // An `Encrypted` column of the type encrypts its JSON. The bounds are higher-ranked for the
     // same reason as `decode`'s.
     let (implementation, types, constraints) = input.generics.split_for_impl();
@@ -80,7 +88,7 @@ pub(crate) fn expand_json(input: DeriveInput) -> TokenStream {
     };
     let binding = binding(name, input.generics, format_ident!("json"), format_ident!("Json"));
 
-    quote!(#binding #decode #encryptable #project #json_column)
+    quote!(#binding #decode #column_type #encryptable #project #json_column)
 }
 
 pub(crate) fn expand_enum(input: DeriveInput) -> syn::Result<TokenStream> {
@@ -121,10 +129,17 @@ pub(crate) fn expand_enum(input: DeriveInput) -> syn::Result<TokenStream> {
             }
         }
     };
+    let column_type = quote! {
+        impl #implementation ::laravel::model::ColumnType for #name #types #constraints {
+            type Kind = Self;
+            type Base = Self;
+            type Null = ::laravel::db::typed::No;
+        }
+    };
     let binding = binding(&name, input.generics, format_ident!("__enum"), format_ident!("Text"));
 
     Ok(quote! {
-        ::laravel::__database! { #binding #decode }
+        ::laravel::__database! { #binding #decode #column_type }
         #project
     })
 }
@@ -187,6 +202,11 @@ pub(crate) fn expand_newtype(input: DeriveInput) -> syn::Result<TokenStream> {
                 <#inner as ::laravel::db::Decode>::decode(__laravel_row, __laravel_index).map(#construct)
             }
         }
+        impl ::laravel::model::ColumnType for #name {
+            type Kind = Self;
+            type Base = Self;
+            type Null = ::laravel::db::typed::No;
+        }
         impl ::laravel::model::__Text for #name where for<'__laravel> #inner: ::laravel::model::__Text {}
         impl ::laravel::model::Numeric for #name where for<'__laravel> #inner: ::laravel::model::Numeric {
             type Sum = <#inner as ::laravel::model::Numeric>::Sum;
@@ -210,7 +230,7 @@ pub(crate) fn expand_newtype(input: DeriveInput) -> syn::Result<TokenStream> {
         {
             fn __update<__M: ::laravel::model::Model, __U: ::laravel::model::Updates<__M>>(
                 self,
-                column: ::laravel::model::Column<__M, #name>,
+                column: ::laravel::model::Column<__M, #name, impl ::laravel::db::typed::ColumnMarker>,
                 update: __U,
             ) -> __U {
                 update.__increment(column, self.0)
@@ -226,7 +246,7 @@ pub(crate) fn expand_newtype(input: DeriveInput) -> syn::Result<TokenStream> {
         {
             fn __update<__M: ::laravel::model::Model, __U: ::laravel::model::Updates<__M>>(
                 self,
-                column: ::laravel::model::Column<__M, #name>,
+                column: ::laravel::model::Column<__M, #name, impl ::laravel::db::typed::ColumnMarker>,
                 update: __U,
             ) -> __U {
                 update.__decrement(column, self.0)

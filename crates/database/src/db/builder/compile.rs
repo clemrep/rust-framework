@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::expr::{
     Aggregate, Arithmetic, Case, ColumnName, ColumnRef, Condition, ConditionKind, Escape, Expr, ExprKind, Function,
     JsonKey, JsonPath, List, Operator, Order, Raw, RawPart, Search, SearchMode, Selection, Source, SourceKind, Target,
-    Values, union_alias,
+    Values, WindowFunction, union_alias,
 };
 use super::{Direction, JoinKind, Lock, Select, Strength, Wait};
 use crate::Result;
@@ -190,6 +190,7 @@ enum Operand {
 
 impl Compiler<'_> {
     fn select(&mut self, query: &Select) -> Result<()> {
+        self.with(query)?;
         let union = match &query.from.0 {
             SourceKind::Union { .. } if query.lock.is_some() => {
                 return Err(crate::error::fail("a query with a `union` can't lock rows"));
@@ -205,6 +206,62 @@ impl Compiler<'_> {
         self.limit_offset(query.limit, query.offset);
         if let Some(lock) = query.lock {
             self.lock(lock);
+        }
+
+        Ok(())
+    }
+
+    /// The `with` clause, which defines the common table expressions that the query reads from or
+    /// joins. Two sources of one name are one expression.
+    fn with(&mut self, query: &Select) -> Result<()> {
+        let sources = std::iter::once(&query.from).chain(query.joins.iter().map(|join| &join.source));
+        let mut defined: Vec<(&str, &Select, bool)> = Vec::new();
+        for source in sources {
+            if let SourceKind::Cte { name, query, recursive } = &source.0
+                && !defined.iter().any(|(existing, ..)| existing == name)
+            {
+                defined.push((name, query, *recursive));
+            }
+        }
+        if defined.is_empty() {
+            return Ok(());
+        }
+        let recursive = defined.iter().any(|(.., recursive)| *recursive);
+        self.sql.push_str(if recursive { "with recursive " } else { "with " });
+        for (index, (name, query, recursive)) in defined.into_iter().enumerate() {
+            self.separator(index, ", ");
+            self.identifier(name);
+            self.sql.push_str(" as ");
+            self.parenthesized(|compiler| match &query.from.0 {
+                // SQLite refuses a recursive reference inside a subquery, which is how it reads
+                // each member of a union.
+                SourceKind::Union { all, queries } if recursive && query.only_reads_from() => {
+                    compiler.recursive_union(*all, queries)?;
+                    compiler.order_by(&query.order_by, true)?;
+                    compiler.limit_offset(query.limit, query.offset);
+                    Ok(())
+                }
+                _ => compiler.select(query),
+            })?;
+        }
+        self.sql.push(' ');
+
+        Ok(())
+    }
+
+    /// The members of a recursive expression's union, which SQLite reads without parentheses.
+    fn recursive_union(&mut self, all: bool, queries: &[Arc<Select>]) -> Result<()> {
+        for (index, query) in queries.iter().enumerate() {
+            self.separator(index, if all { " union all " } else { " union " });
+            let bare = self.driver == Driver::Sqlite
+                && query.order_by.is_empty()
+                && query.limit.is_none()
+                && query.offset.is_none();
+            if bare {
+                self.select(query)?;
+            } else {
+                self.union_member(|compiler| compiler.select(query))?;
+            }
         }
 
         Ok(())
@@ -357,6 +414,7 @@ impl Compiler<'_> {
                 self.sql.push_str(" as ");
                 self.identifier(union_alias(queries));
             }
+            SourceKind::Cte { name, .. } => self.identifier(name),
             SourceKind::Raw(raw) => self.raw(raw)?,
         }
 
@@ -654,26 +712,7 @@ impl Compiler<'_> {
                 self.arithmetic_operand(right, *arithmetic, true)?;
             }
             ExprKind::Function(function, expr) => self.function(*function, expr)?,
-            // PostgreSQL and MySQL average integers and decimals as decimals, and SQLite as floats, so
-            // every driver averages as a float, which decodes into `f64` on each of them.
-            ExprKind::Aggregate(Aggregate::Avg, expr) => {
-                self.sql.push_str("cast(avg(");
-                self.expr(expr)?;
-                self.sql.push_str(match self.driver {
-                    Driver::Postgres => ") as double precision)",
-                    Driver::MySql | Driver::MariaDb => ") as double)",
-                    Driver::Sqlite => ") as real)",
-                });
-            }
-            ExprKind::Aggregate(aggregate, expr) => {
-                self.sql.push_str(aggregate.name());
-                self.sql.push_str(match aggregate {
-                    Aggregate::CountDistinct => "(distinct ",
-                    _ => "(",
-                });
-                self.expr(expr)?;
-                self.sql.push(')');
-            }
+            ExprKind::Aggregate(aggregate, expr) => self.aggregate(*aggregate, expr, None)?,
             ExprKind::Subquery(query) => self.parenthesized(|compiler| compiler.select(query))?,
             ExprKind::Condition(condition) => {
                 self.parenthesized(|compiler| compiler.condition(condition, Group::Top))?;
@@ -710,18 +749,61 @@ impl Compiler<'_> {
                 }
                 let _ = write!(self.sql, " else {} end", matches.len());
             }
-            ExprKind::RowNumber(partition, order) => {
-                self.sql.push_str("row_number() over ");
-                self.parenthesized(|compiler| {
-                    compiler.sql.push_str("partition by ");
-                    compiler.list(partition)?;
-                    compiler.order_by(order, false)
-                })?;
+            ExprKind::Window(WindowFunction::Aggregate(aggregate, expr), partition, order) => {
+                self.aggregate(*aggregate, expr, Some((partition, order)))?;
+            }
+            ExprKind::Window(function, partition, order) => {
+                self.sql.push_str(match function {
+                    WindowFunction::Rank => "rank()",
+                    WindowFunction::DenseRank => "dense_rank()",
+                    WindowFunction::RowNumber | WindowFunction::Aggregate(..) => "row_number()",
+                });
+                self.over(partition, order)?;
             }
             ExprKind::Raw(raw) => self.raw(raw)?,
         }
 
         Ok(())
+    }
+
+    /// An aggregate, over the rows of a query or group, or over each row's `window`.
+    fn aggregate(&mut self, aggregate: Aggregate, expr: &Expr, window: Option<(&[Expr], &[Order])>) -> Result<()> {
+        // PostgreSQL and MySQL average integers and decimals as decimals, and SQLite as floats, so
+        // every driver averages as a float, which decodes into `f64` on each of them.
+        let average = matches!(aggregate, Aggregate::Avg);
+        if average {
+            self.sql.push_str("cast(");
+        }
+        self.sql.push_str(aggregate.name());
+        self.sql.push_str(match aggregate {
+            Aggregate::CountDistinct => "(distinct ",
+            _ => "(",
+        });
+        self.expr(expr)?;
+        self.sql.push(')');
+        if let Some((partition, order)) = window {
+            self.over(partition, order)?;
+        }
+        if average {
+            self.sql.push_str(match self.driver {
+                Driver::Postgres => " as double precision)",
+                Driver::MySql | Driver::MariaDb => " as double)",
+                Driver::Sqlite => " as real)",
+            });
+        }
+
+        Ok(())
+    }
+
+    fn over(&mut self, partition: &[Expr], order: &[Order]) -> Result<()> {
+        self.sql.push_str(" over ");
+        self.parenthesized(|compiler| {
+            if !partition.is_empty() {
+                compiler.sql.push_str("partition by ");
+                compiler.list(partition)?;
+            }
+            compiler.order_by(order, false)
+        })
     }
 
     /// Parenthesize a nested operation that binds looser than its parent, or as loosely on the right.

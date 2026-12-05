@@ -370,6 +370,12 @@ async fn has_many_through_loads_each_parents_rows_with_one_query(app: Applicatio
         assert_eq!(commits(&projects[1].deployments), ["d", "e"]);
         assert_eq!(commits(&projects[2].deployments), Vec::<&str>::new());
 
+        let in_production = Project::query()
+            .with(Project::deployments.query(|deployments| deployments.filter(Environment::name.eq("production"))))
+            .find_or_fail(1)
+            .await?;
+        assert_eq!(commits(&in_production.deployments), ["a", "c"]);
+
         let cloud = Project::find_or_fail(1).await?;
         assert_eq!(commits(&cloud.deployments().get().await?), ["a", "b", "c", "f"]);
         assert_eq!(cloud.deployments().count().await?, 4);

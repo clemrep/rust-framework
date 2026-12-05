@@ -21,9 +21,11 @@ use super::join_row::JoinRow;
 use super::loaded::{Aggregates, RelationKeys, deserialize_entries, not_loaded, serialize_entries};
 use super::query::{__Connection, __query};
 use super::relation::{__RelationMethod, CHUNK, IntoEager, IntoHas, RelatedQuery, add, correlated, load_all};
+use super::typed::Predicate;
 use super::{Column, ForeignKey, Model, ModelKey};
 use crate::Result;
-use crate::db::{AnyRow, Builder, Condition, Decode, IntoCondition, IntoExpr, Nullable, Value};
+use crate::db::typed::{Nil, Own};
+use crate::db::{AnyRow, Builder, Condition, Decode, Filter, IntoExpr, Nullable, Value};
 
 /// An enum of the models that a `#[morph_to]` relation may hold, such as the posts and videos
 /// that a comment belongs to.
@@ -329,7 +331,7 @@ impl<E: Morph, N: Model<Key = E::Key>> __MorphVariant<E> for __Variant<E, N> {
             let rows = query.model_rows().called_at(location);
             let mut models = Vec::new();
             for keys in keys.chunks(CHUNK) {
-                let chunk = rows.clone().filter(N::META.key.expr().is_in(keys.iter().cloned()));
+                let chunk = rows.clone().filter(N::META.key.__expr().is_in(keys.iter().cloned()));
                 models.extend(chunk.get::<N>().await?);
             }
             load_all(&loaders, &mut models, location).await?;
@@ -358,7 +360,7 @@ impl<E: Morph, N: Model<Key = E::Key>> __MorphVariant<E> for __Variant<E, N> {
     }
 
     fn exists(&self, parent_table: &'static str, id_column: crate::db::Expr) -> Condition {
-        correlated(__query::<N>(), N::META.key.expr(), parent_table, id_column)
+        correlated(__query::<N>(), N::META.key.__expr(), parent_table, id_column)
     }
 }
 
@@ -372,7 +374,7 @@ fn related_query<N: Model>(query: &(dyn Any + Send + Sync)) -> &RelatedQuery<N> 
 /// Returns the condition that a row's `#[morph_to]` relation `K` refers to an `N` that `query`
 /// returns.
 fn exists_of<K: MorphField, N: Model>(query: Builder<N>) -> Condition {
-    K::TYPE.expr().eq(N::META.morph) & refers_to::<K, N>(query)
+    K::TYPE.__expr().eq(N::META.morph) & refers_to::<K, N>(query)
 }
 
 /// Returns the condition that a row's `#[morph_to]` relation `K` holds the key of a row that
@@ -380,9 +382,9 @@ fn exists_of<K: MorphField, N: Model>(query: Builder<N>) -> Condition {
 fn refers_to<K: MorphField, N: Model>(query: Builder<N>) -> Condition {
     correlated(
         query,
-        N::META.key.expr(),
+        N::META.key.__expr(),
         <K::Parent as Model>::META.table,
-        K::ID.expr(),
+        K::ID.__expr(),
     )
 }
 
@@ -720,8 +722,8 @@ pub trait MorphRelation<M: Model>: Copy + Send + Sync + 'static {
         N: Model,
         <Self::Field as MorphField>::Enum: Variant<N>,
     {
-        let field = Self::Field::TYPE.expr().eq(N::META.morph);
-        field & Self::Field::ID.expr().eq(N::META.key.get(model).clone())
+        let field = Self::Field::TYPE.__expr().eq(N::META.morph);
+        field & Self::Field::ID.__expr().eq(N::META.key.get(model).clone())
     }
 
     /// Returns the condition that the relation refers to an existing row of any of the enum's
@@ -744,7 +746,7 @@ fn exists_any<K: MorphField>() -> Condition {
     <K::Enum as Morph>::__VARIANTS
         .iter()
         .map(|variant| {
-            K::TYPE.expr().eq(variant.morph_name()) & variant.exists(<K::Parent as Model>::META.table, K::ID.expr())
+            K::TYPE.__expr().eq(variant.morph_name()) & variant.exists(<K::Parent as Model>::META.table, K::ID.__expr())
         })
         .reduce(|any, variant| any | variant)
         .unwrap_or_else(Condition::never)
@@ -767,14 +769,14 @@ impl<K, N> Copy for MorphOf<K, N> {}
 impl<K: MorphField, N: Model> MorphOf<K, N> {
     /// Returns the condition that the relation refers to an existing `N`.
     #[must_use]
-    pub fn exists(self) -> Condition {
-        exists_of::<K, N>(__query::<N>())
+    pub fn exists(self) -> Predicate<K::Parent> {
+        Predicate::new(exists_of::<K, N>(__query::<N>()))
     }
 
     /// Returns the condition that the relation refers to an `N` that meets `condition`.
     #[must_use]
-    pub fn exists_where(self, condition: impl IntoCondition) -> Condition {
-        exists_of::<K, N>(__query::<N>().filter(condition))
+    pub fn exists_where<I>(self, condition: impl Filter<N, Own<N>, I>) -> Predicate<K::Parent> {
+        Predicate::new(exists_of::<K, N>(__query::<N>().filter_unchecked(condition)))
     }
 }
 
@@ -785,6 +787,7 @@ where
     K::Enum: Variant<N>,
 {
     type Related = N;
+    type Tables = Own<N>;
 
     fn __exists(self, condition: Option<Condition>) -> Condition {
         exists_of::<K, N>(__query::<N>().filter(condition))
@@ -793,12 +796,13 @@ where
     /// Returns the condition for rows that refer to an `N` that no longer exists or doesn't meet
     /// `condition`. Rows that refer to another type don't match.
     fn __missing(self, condition: Option<Condition>) -> Condition {
-        K::TYPE.expr().eq(N::META.morph) & !refers_to::<K, N>(__query::<N>().filter(condition))
+        K::TYPE.__expr().eq(N::META.morph) & !refers_to::<K, N>(__query::<N>().filter(condition))
     }
 }
 
 impl<K: MorphField> __RelationMethod<K::Parent> for MorphQuery<K> {
     type Related = K::Enum;
+    type Tables = Nil;
 
     fn __with<F: 'static>(query: Builder<K::Parent>) -> Builder<K::Parent> {
         MorphEager::<K>::new().__with(query)

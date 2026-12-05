@@ -2,7 +2,7 @@ use std::sync::Mutex;
 
 use laravel::config::database::ConnectionConfig;
 use laravel::container::Inject;
-use laravel::db::{self, Condition, Value};
+use laravel::db::{self, Predicate, Value};
 use laravel::event::{Event, listener};
 use laravel::model::{
     self, BelongsTo, Changes, Created, Deleted, Draft, Fill, FoundOrCreated, HasMany, Hooks, Updated, create, model,
@@ -35,11 +35,11 @@ impl Hooks for User {
 }
 
 impl User {
-    pub fn popular() -> Condition {
+    pub fn popular() -> Predicate<User> {
         User::votes.gt(100)
     }
 
-    pub fn of_type(kind: &str) -> Condition {
+    pub fn of_type(kind: &str) -> Predicate<User> {
         User::kind.eq(kind)
     }
 }

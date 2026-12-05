@@ -519,7 +519,9 @@ let unrecognized = User::query()
     .await?;
 ```
 
-`User::posts.exists()` produces the same check as a composable `db::Condition`, allowing you to combine it with `|`, `&`, and `!` or nest it inside `has_where`. For example, these queries find users who either have a post or a `@laravel.com` address, and users who have at least one post with comments:
+The condition you pass to `has_where` and `doesnt_have_where` is a condition on the related model, `Post` here, and the compiler checks it: a condition on another model, such as `User::name.eq("Taylor")`, does not compile. A [through relationship](#has-many-through) also accepts conditions on the model it goes through.
+
+`User::posts.exists()` produces the same check as a composable condition on `User`, a `db::Predicate<User>`, allowing you to combine it with `|`, `&`, and `!` or nest it inside `has_where`. For example, these queries find users who either have a post or a `@laravel.com` address, and users who have at least one post with comments:
 
 ```rust
 let users = User::query()
@@ -568,7 +570,7 @@ let popular = User::query()
     .await?;
 ```
 
-Because count comparisons return a standard `db::Condition`, you can combine them with `|` or nest them inside `has_where`. These queries find users who have either exactly one post or a `@laravel.com` address, and users who have a post with at least five comments:
+Because count comparisons return a condition on the model that has the relationship, a `db::Predicate<User>` here, you can combine them with `|` or nest them inside `has_where`. These queries find users who have either exactly one post or a `@laravel.com` address, and users who have a post with at least five comments:
 
 ```rust
 let users = User::query()
@@ -1148,11 +1150,11 @@ Calling `user.roles().get()` directly continues to return plain `Role` models wi
 `#[join_row]` generates typed column constants (like `Membership::expires_at`) that work in any query joining the join table: relationship queries, constrained eager loads, `has_where`, `doesnt_have_where`, and `with_count`. You may define reusable query scopes and instance methods directly on the join-row struct:
 
 ```rust
-use laravel::db::Condition;
+use laravel::db::Predicate;
 
 impl Membership {
     /// Memberships that haven't expired...
-    pub fn current() -> Condition {
+    pub fn current() -> Predicate<Membership> {
         Membership::expires_at.is_null() | Membership::expires_at.gt(laravel::now())
     }
 

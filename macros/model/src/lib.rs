@@ -1,8 +1,8 @@
 //! Laravel for Rust's procedural macros for models. Use them through the `laravel` crate, which re-exports and
 //! documents them:
 //!
-//! - `#[laravel::model::model]`, `#[laravel::model::factory]`, `#[laravel::model::morph]` and
-//!   `#[laravel::model::join_row]`
+//! - `#[laravel::model::model]`, `#[laravel::model::factory]`, `#[laravel::model::morph]`,
+//!   `#[laravel::model::join_row]` and `#[laravel::model::view]`
 //! - `laravel::model::Fill`, and `laravel::model::{create!, row!, update!}`
 
 mod factory;
@@ -12,6 +12,7 @@ mod model;
 mod morph;
 mod relation;
 mod search;
+mod view;
 mod write;
 
 use laravel_rust_macro_support::{self as syntax, NoArguments, attribute, expand};
@@ -67,6 +68,16 @@ pub fn join_row(args: TokenStream, input: TokenStream) -> TokenStream {
         input,
         "`#[join_row]` goes on a struct with a field per column of the join table",
         join_row::expand,
+    )
+}
+
+#[proc_macro_attribute]
+pub fn view(args: TokenStream, input: TokenStream) -> TokenStream {
+    attribute(
+        args,
+        input,
+        "`#[view]` goes on a struct with a field per column of a query's rows",
+        view::expand,
     )
 }
 

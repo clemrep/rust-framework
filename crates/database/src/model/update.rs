@@ -13,6 +13,7 @@ use super::query::{key_is, query_of};
 use super::write::{Assignments, FillValue, key_of};
 use super::{Column, ColumnsOf, Fill, ForeignKey, Model};
 use crate::Result;
+use crate::db::typed::ColumnMarker;
 use crate::db::{Builder, Condition, Expr, IntoExpr, Value, Values, col};
 use futures_util::future::BoxFuture;
 
@@ -25,12 +26,12 @@ pub trait Updates<M: Model>: Sized {
     fn __set<C: ColumnsOf<M>, V: FillValue<C::Value>>(self, column: C, value: V) -> Self;
 
     #[must_use]
-    fn __increment<T>(self, column: Column<M, T>, amount: T) -> Self
+    fn __increment<T>(self, column: Column<M, T, impl ColumnMarker>, amount: T) -> Self
     where
         T: Add<Output = T> + IntoExpr + Clone + Send + Sync + 'static;
 
     #[must_use]
-    fn __decrement<T>(self, column: Column<M, T>, amount: T) -> Self
+    fn __decrement<T>(self, column: Column<M, T, impl ColumnMarker>, amount: T) -> Self
     where
         T: Sub<Output = T> + IntoExpr + Clone + Send + Sync + 'static;
 }
@@ -103,8 +104,8 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
     /// `parent` into the relation's `field`.
     pub fn belongs_to<N, K, F, S>(
         mut self,
-        foreign: Column<M, F>,
-        owner: Column<N, K>,
+        foreign: Column<M, F, impl ColumnMarker>,
+        owner: Column<N, K, impl ColumnMarker>,
         parent: &N,
         field: fn(&mut M) -> &mut S,
         relation: &'static str,
@@ -134,7 +135,7 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
 
     /// Adds `amount` to `column`, both in the database as `column = column + amount` and on the
     /// model.
-    pub fn increment<T>(self, column: Column<M, T>, amount: T) -> Self
+    pub fn increment<T>(self, column: Column<M, T, impl ColumnMarker>, amount: T) -> Self
     where
         T: Add<Output = T> + IntoExpr + Clone + Send + Sync + 'static,
     {
@@ -148,7 +149,7 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
 
     /// Subtracts `amount` from `column`, both in the database as `column = column - amount` and
     /// on the model.
-    pub fn decrement<T>(self, column: Column<M, T>, amount: T) -> Self
+    pub fn decrement<T>(self, column: Column<M, T, impl ColumnMarker>, amount: T) -> Self
     where
         T: Sub<Output = T> + IntoExpr + Clone + Send + Sync + 'static,
     {
@@ -162,7 +163,7 @@ impl<'a, M: Model> UpdateBuilder<'a, M> {
 
     fn arithmetic<T>(
         mut self,
-        column: Column<M, T>,
+        column: Column<M, T, impl ColumnMarker>,
         apply: fn(T, T) -> T,
         write: fn(Expr, T) -> Expr,
         amount: T,
@@ -202,14 +203,14 @@ impl<M: Model> Updates<M> for UpdateBuilder<'_, M> {
         self.set(column, value)
     }
 
-    fn __increment<T>(self, column: Column<M, T>, amount: T) -> Self
+    fn __increment<T>(self, column: Column<M, T, impl ColumnMarker>, amount: T) -> Self
     where
         T: Add<Output = T> + IntoExpr + Clone + Send + Sync + 'static,
     {
         self.increment(column, amount)
     }
 
-    fn __decrement<T>(self, column: Column<M, T>, amount: T) -> Self
+    fn __decrement<T>(self, column: Column<M, T, impl ColumnMarker>, amount: T) -> Self
     where
         T: Sub<Output = T> + IntoExpr + Clone + Send + Sync + 'static,
     {
@@ -321,8 +322,8 @@ impl<M: Model> MassUpdateBuilder<M> {
     /// Sets `foreign`, the column of a `#[belongs_to]` relation, to the key of `parent`.
     pub fn belongs_to<N, K, F, S>(
         self,
-        foreign: Column<M, F>,
-        owner: Column<N, K>,
+        foreign: Column<M, F, impl ColumnMarker>,
+        owner: Column<N, K, impl ColumnMarker>,
         parent: &N,
         _field: fn(&mut M) -> &mut S,
         _relation: &'static str,
@@ -344,7 +345,11 @@ impl<M: Model> MassUpdateBuilder<M> {
 
     /// Adds `amount` to `column` in the database as `column = column + amount`. When a setter
     /// also sets the column, it adds `amount` to that value instead.
-    pub fn increment<T: Add<Output = T> + IntoExpr>(mut self, column: Column<M, T>, amount: T) -> Self {
+    pub fn increment<T: Add<Output = T> + IntoExpr>(
+        mut self,
+        column: Column<M, T, impl ColumnMarker>,
+        amount: T,
+    ) -> Self {
         self.arithmetic
             .push((column.name(), |value, amount| value + amount, amount.into_expr()));
         self
@@ -352,7 +357,11 @@ impl<M: Model> MassUpdateBuilder<M> {
 
     /// Subtracts `amount` from `column` in the database as `column = column - amount`. When a
     /// setter also sets the column, it subtracts `amount` from that value instead.
-    pub fn decrement<T: Sub<Output = T> + IntoExpr>(mut self, column: Column<M, T>, amount: T) -> Self {
+    pub fn decrement<T: Sub<Output = T> + IntoExpr>(
+        mut self,
+        column: Column<M, T, impl ColumnMarker>,
+        amount: T,
+    ) -> Self {
         self.arithmetic
             .push((column.name(), |value, amount| value - amount, amount.into_expr()));
         self
@@ -364,14 +373,14 @@ impl<M: Model> Updates<M> for MassUpdateBuilder<M> {
         self.set(column, value)
     }
 
-    fn __increment<T>(self, column: Column<M, T>, amount: T) -> Self
+    fn __increment<T>(self, column: Column<M, T, impl ColumnMarker>, amount: T) -> Self
     where
         T: Add<Output = T> + IntoExpr + Clone + Send + Sync + 'static,
     {
         self.increment(column, amount)
     }
 
-    fn __decrement<T>(self, column: Column<M, T>, amount: T) -> Self
+    fn __decrement<T>(self, column: Column<M, T, impl ColumnMarker>, amount: T) -> Self
     where
         T: Sub<Output = T> + IntoExpr + Clone + Send + Sync + 'static,
     {
@@ -538,7 +547,7 @@ pub fn __update_values<M: Model>(model: &M, values: Values) -> impl Future<Outpu
 }
 
 /// Methods that update every row a model query matches.
-impl<M: Model> Builder<M> {
+impl<M: Model, S> Builder<M, S> {
     /// Starts an update of every row that the query matches, without loading the rows.
     ///
     /// Set the columns with the model's setters, then await the update to get the number of rows
@@ -568,7 +577,7 @@ impl<M: Model> Builder<M> {
     /// can't be hashed.
     #[track_caller]
     pub fn update(&self) -> M::MassUpdate {
-        MassUpdateBuilder::new(self.clone().called_at(self.call_site())).into()
+        MassUpdateBuilder::new(self.clone().called_at(self.call_site()).restated()).into()
     }
 
     /// Updates every row that the query matches with `values`, and returns the number of rows it
@@ -599,8 +608,8 @@ impl<M: Model> Builder<M> {
     /// Returns the same errors as [`update`](Self::update), and an error when the database
     /// rejects a column or a value.
     #[track_caller]
-    pub fn update_values(&self, values: Values) -> impl Future<Output = Result<u64>> + use<M> {
-        let query = single_table(self.clone().called_at(self.call_site()));
+    pub fn update_values(&self, values: Values) -> impl Future<Output = Result<u64>> + use<M, S> {
+        let query = single_table(self.clone().called_at(self.call_site()).restated());
         async move {
             if values.0.is_empty() {
                 return Ok(0);
@@ -630,8 +639,8 @@ impl<M: Model> Builder<M> {
     ///
     /// Returns an error when the query has a `having` or a union, or when the query fails.
     #[track_caller]
-    pub fn delete(&self) -> impl Future<Output = Result<u64>> + use<M> {
-        single_table(self.clone().called_at(self.call_site())).delete_rows()
+    pub fn delete(&self) -> impl Future<Output = Result<u64>> + use<M, S> {
+        single_table(self.clone().called_at(self.call_site()).restated()).delete_rows()
     }
 
     /// Starts an update that adds `amount` to `column` in every row the query matches, as
@@ -641,8 +650,12 @@ impl<M: Model> Builder<M> {
     ///
     /// Returns the same errors as [`update`](Self::update).
     #[track_caller]
-    pub fn increment<T: Add<Output = T> + IntoExpr>(&self, column: Column<M, T>, amount: T) -> M::MassUpdate {
-        MassUpdateBuilder::new(self.clone().called_at(self.call_site()))
+    pub fn increment<T: Add<Output = T> + IntoExpr>(
+        &self,
+        column: Column<M, T, impl ColumnMarker>,
+        amount: T,
+    ) -> M::MassUpdate {
+        MassUpdateBuilder::new(self.clone().called_at(self.call_site()).restated())
             .increment(column, amount)
             .into()
     }
@@ -654,8 +667,12 @@ impl<M: Model> Builder<M> {
     ///
     /// Returns the same errors as [`update`](Self::update).
     #[track_caller]
-    pub fn decrement<T: Sub<Output = T> + IntoExpr>(&self, column: Column<M, T>, amount: T) -> M::MassUpdate {
-        MassUpdateBuilder::new(self.clone().called_at(self.call_site()))
+    pub fn decrement<T: Sub<Output = T> + IntoExpr>(
+        &self,
+        column: Column<M, T, impl ColumnMarker>,
+        amount: T,
+    ) -> M::MassUpdate {
+        MassUpdateBuilder::new(self.clone().called_at(self.call_site()).restated())
             .decrement(column, amount)
             .into()
     }

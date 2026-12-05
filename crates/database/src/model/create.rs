@@ -18,6 +18,7 @@ use super::write::{Assignments, Columns, FillValue};
 use super::{Column, ColumnsOf, Field, Fill, ForeignKey, KeySource, Model, ModelKey, Timestamps};
 use super::{Creates, Entries};
 use crate::Result;
+use crate::db::typed::ColumnMarker;
 use crate::db::{AnyConnection, AnyRow, Builder, Expr, IntoExpr, On, RowReader, Values};
 use futures_util::future::BoxFuture;
 
@@ -126,8 +127,8 @@ impl<M: Model> CreateBuilder<M> {
     /// When `parent` is a create, the builder creates the parent first.
     pub fn belongs_to<N, K, F, S>(
         mut self,
-        foreign: Column<M, F>,
-        owner: Column<N, K>,
+        foreign: Column<M, F, impl ColumnMarker>,
+        owner: Column<N, K, impl ColumnMarker>,
         parent: impl IntoParent<N>,
         field: fn(&mut M) -> &mut S,
         relation: &'static str,
@@ -771,7 +772,7 @@ pub fn __create_many<M: Model, V: IntoCreate<M>>(creates: impl IntoIterator<Item
 }
 
 /// Methods that create through a model query, such as the query of a relation.
-impl<M: Model> Builder<M> {
+impl<M: Model, S> Builder<M, S> {
     /// Starts a create of a row, like the model's `create`.
     ///
     /// When the query is a relation's query, such as `post.comments()`, the create also sets the
@@ -828,7 +829,7 @@ async fn insert<M: Model>(
         query.model_rows(),
         values,
         M::META.key.name(),
-        M::META.key.expr(),
+        M::META.key.__expr(),
         M::META.name,
         location,
     )

@@ -133,7 +133,7 @@ impl OrderInternals for Order {
     }
 }
 
-impl<M> BuilderInternals for Builder<M> {
+impl<M, S, Mo, Se> BuilderInternals for Builder<M, S, Mo, Se> {
     fn filters(&self) -> &[Condition] {
         &self.select.filter
     }

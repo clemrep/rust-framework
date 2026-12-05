@@ -204,7 +204,7 @@ where
         let mut query = __query::<C>().filter(foreign.eq(key.clone()));
         // With a `filter`, the relation holds the parent only when the parent meets it...
         if relation.condition().is_some() {
-            query = query.filter(relation.exists(__query::<P>().filter(owner.expr().eq(key))));
+            query = query.filter(relation.exists(__query::<P>().filter(owner.__expr().eq(key))));
         }
 
         Ok(Box::new(query) as Box<dyn Any + Send>)
@@ -230,7 +230,7 @@ pub mod __route_field {
     use crate::url::RouteParam;
 
     #[derive(Debug)]
-    pub struct Field<M, T>(pub Column<M, T>);
+    pub struct Field<M, T, C>(pub Column<M, T, C>);
 
     pub trait Routable<M> {
         fn condition(&self, field: &str, param: &__Parameter) -> Result<Condition>;
@@ -238,7 +238,7 @@ pub mod __route_field {
         fn param(&self, field: &str, model: &M) -> std::result::Result<String, String>;
     }
 
-    impl<M, T> Routable<M> for Field<M, T>
+    impl<M, T, C> Routable<M> for Field<M, T, C>
     where
         M: Model,
         T: DeserializeOwned + IntoExpr + Decode + RouteParam + Clone + Send + Sync + 'static,
@@ -252,7 +252,7 @@ pub mod __route_field {
                 )
             })?;
 
-            Ok(self.0.eq(value))
+            Ok(self.0.eq(value).unchecked())
         }
 
         fn param(&self, _field: &str, model: &M) -> std::result::Result<String, String> {
@@ -266,7 +266,7 @@ pub mod __route_field {
         fn param(&self, field: &str, model: &M) -> std::result::Result<String, String>;
     }
 
-    impl<M: Model, T> Unroutable<M> for &Field<M, T> {
+    impl<M: Model, T, C> Unroutable<M> for &Field<M, T, C> {
         fn condition(&self, field: &str, _param: &__Parameter) -> Result<Condition> {
             Err(crate::error::fail(unroutable::<M, T>(field)))
         }

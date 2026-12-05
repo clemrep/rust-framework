@@ -529,11 +529,11 @@ fn import<M: Searchable>(fresh: bool) -> BoxFuture<'static, Result<Imported>> {
         loop {
             let mut page = query.clone();
             if let Some(last) = after.take() {
-                page = page.filter(M::META.key.expr().gt(last));
+                page = page.filter(M::META.key.__expr().gt(last));
             }
             let models = page
                 .unordered()
-                .order_by(M::META.key.expr().asc())
+                .order_by(M::META.key.__expr().asc())
                 .limit(CHUNK as u64)
                 .get()
                 .await?;

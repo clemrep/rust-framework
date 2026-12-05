@@ -6,6 +6,7 @@
     - [Aggregates](#aggregates)
     - [Chunking and streaming](#chunking-and-streaming)
 - [Select statements](#select-statements)
+    - [Window functions](#window-functions)
 - [Conditions](#conditions)
     - [Comparing columns and values](#comparing-columns-and-values)
     - [Combining conditions](#combining-conditions)
@@ -18,6 +19,7 @@
 - [Ordering, grouping, limit, and offset](#ordering-grouping-limit-and-offset)
 - [Conditional clauses](#conditional-clauses)
 - [Joins](#joins)
+    - [Common table expressions](#common-table-expressions)
 - [Unions](#unions)
 - [Raw expressions](#raw-expressions)
 - [Inserts](#inserts)
@@ -34,6 +36,8 @@
 Most database interactions come down to reading and writing rows: listing recent posts, counting orders, or archiving inactive records. The query builder lets you build these queries fluently in Rust and decode typed rows back.
 
 Laravel generates the SQL for your active database driver, binds all values as parameters, and runs the query across PostgreSQL, MySQL, MariaDB, and SQLite using the same connections, read replicas, and transactions as [raw queries](database.md#raw-queries). Because [models](models.md) build on the query builder, the reads, updates, and deletes on this page apply to model queries as well.
+
+A `db::table` query names its tables and columns with strings, and the database is the first to check them. A model query also takes typed columns, and [the compiler checks](models.md#what-the-compiler-checks) that each one belongs to a table the query reads, that aggregates and groups agree, and that the rows have the selected types.
 
 You may use `db::table` to begin a query for a table. It returns a fluent query builder, allowing you to chain constraints onto the query before retrieving the results with `get`. For example, this handler lists the ten most recent active users:
 
@@ -206,6 +210,25 @@ let totals = db::table("orders")
 
 > [!WARNING]
 > Although Laravel quotes every table and column name to prevent SQL injection, passing untrusted request input as a column name can still expose columns users shouldn't be able to read or sort by. Always validate user-supplied column names against an explicit allowlist before passing them to a query.
+
+<a name="window-functions"></a>
+### Window functions
+
+A window function computes a value for each row from the rows around it. Describe those rows with `db::window()`, `partition_by`, and `order_by`, then call `over` on `db::row_number()`, `db::rank()`, `db::dense_rank()`, or an aggregate, and give the value a name with `alias`. For example, this query numbers each user's orders from the largest, next to the user's total:
+
+```rust
+let by_user = db::window().partition_by("user_id");
+
+let orders = db::table("orders").select((
+    col("id"),
+    db::row_number()
+        .over(by_user.clone().order_by(col("total").desc()))
+        .alias("position"),
+    col("total").sum().over(by_user).alias("user_total"),
+));
+```
+
+A model query checks the columns of its windows, as described in the [models guide](models.md#window-functions).
 
 <a name="conditions"></a>
 ## Conditions
@@ -407,6 +430,8 @@ let users = db::table("users").order_by(last_login.desc());
 let customers = db::table("users")
     .filter(db::exists(db::table("orders").filter(col("orders.user_id").eq(col("users.id")))));
 ```
+
+A model query passed to `db::exists` gives a typed condition, and reads the outer query's typed columns once it names the outer model with [`correlated`](models.md#comparing-with-subqueries).
 
 <a name="json-columns"></a>
 ### JSON columns
@@ -666,6 +691,42 @@ let authors = db::table("users")
 ```
 
 You may also pass `db::sub` to `db::table` to query directly from a derived table.
+
+<a name="common-table-expressions"></a>
+### Common table expressions
+
+`db::cte` names a query as a common table expression, which the database writes in a `WITH` clause before the query that reads it. Join it, or pass it to `db::table`, as you would a table:
+
+```rust
+let totals = db::cte(
+    db::table("orders")
+        .select(("user_id", col("total").sum().alias("spent")))
+        .group_by(["user_id"]),
+    "totals",
+);
+
+let big_spenders = db::table("users")
+    .join(totals, col("totals.user_id").eq(col("users.id")))
+    .filter(col("totals.spent").gt(1000))
+    .select(["users.name", "totals.spent"]);
+```
+
+`db::recursive_cte` takes a union whose later queries read the expression itself, which is how a query walks a tree. The first query finds the first rows, and the next one joins the expression's name to find more, until it finds none:
+
+```rust
+let roots = db::table("categories")
+    .select(["id", "parent_id"])
+    .filter(col("parent_id").is_null());
+let children = db::table("categories")
+    .select(["categories.id", "categories.parent_id"])
+    .join("tree", col("categories.parent_id").eq(col("tree.id")));
+
+let tree = db::table(db::recursive_cte(db::union_all([roots, children]), "tree"));
+```
+
+A model query declares the rows of an expression as a [view](models.md#views-of-a-query), which types its columns.
+
+A model query joins another model by its query, as in `.join(User::query(), Post::user_id.eq(User::id))`, which lets it read that model's [typed columns](models.md#joining-models).
 
 <a name="unions"></a>
 ## Unions

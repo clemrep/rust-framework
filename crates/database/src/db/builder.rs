@@ -1,9 +1,11 @@
 //! Queries you build clause by clause, which compile to an [`AnyQuery`](crate::db::AnyQuery) for
 //! the connection's driver.
 
+mod clauses;
 mod compile;
 mod execute;
 mod expr;
+pub(crate) mod facts;
 mod internals;
 mod model;
 
@@ -12,8 +14,13 @@ use std::marker::PhantomData;
 use std::panic::Location;
 use std::sync::Arc;
 
+use self::facts::{Cons, Nil, Ungrouped, Whole};
 use super::AnyConnection;
 
+pub use self::clauses::{
+    ColumnIn, Combine, Exists, Filter, GroupBy, GroupItem, GroupList, Having, JoinOn, JoinSource, OnCondition, Only,
+    OrderIn, RightJoinSource,
+};
 pub use self::compile::Sql;
 pub(crate) use self::compile::{Fragment, Parameters, render, search_language, sql_name};
 pub use self::execute::{IntoRows, IntoUpdates, MultipleRecordsFound, RecordNotFound};
@@ -25,7 +32,9 @@ pub use self::expr::{
 pub use self::internals::{BuilderInternals, ColumnTest, ConditionInternals, ExprInternals, OrderInternals, Test};
 pub(crate) use self::model::{Creates, Entries, InlineColumn, Loader, Timestamps};
 
-pub(crate) use self::expr::{ColumnName, ExprKind, Requalify, SourceKind, row_number};
+pub(crate) use self::expr::{
+    Arithmetic, ColumnName, ExprKind, Requalify, SourceKind, WindowFunction, exists_unchecked, row_number,
+};
 
 /// Start a query on a table of the default connection.
 ///
@@ -67,10 +76,63 @@ pub fn table(source: impl Into<Source>) -> Builder {
 /// let authors = db::table("users")
 ///     .join(db::sub(latest, "latest"), col("latest.user_id").eq(col("users.id")));
 /// ```
-pub fn sub<M>(query: Builder<M>, alias: impl Into<String>) -> Source {
+pub fn sub<M, S, Mo, Se>(query: Builder<M, S, Mo, Se>, alias: impl Into<String>) -> Source {
     Source(SourceKind::Subquery {
         query: Arc::new(query.select),
         alias: alias.into(),
+    })
+}
+
+/// Use a query as a common table expression named `name`, which you may pass to [`table`] or to a
+/// join. The query that reads it defines it in a `with` clause. An expression has no alias, so a
+/// query reads it once.
+///
+/// ```
+/// use laravel::db::{self, col};
+///
+/// let totals = db::cte(
+///     db::table("orders")
+///         .select(("user_id", col("total").sum().alias("spent")))
+///         .group_by(["user_id"]),
+///     "totals",
+/// );
+///
+/// let big_spenders = db::table("users")
+///     .join(totals, col("totals.user_id").eq(col("users.id")))
+///     .filter(col("totals.spent").gt(1000));
+/// ```
+///
+/// Only a query that reads rows defines the expression, so `update` and `delete` can't read one.
+pub fn cte<M, S, Mo, Se>(query: Builder<M, S, Mo, Se>, name: impl Into<String>) -> Source {
+    Source(SourceKind::Cte {
+        name: name.into(),
+        query: Arc::new(query.select),
+        recursive: false,
+    })
+}
+
+/// As [`cte`], for a query that reads its own rows under `name`.
+///
+/// The query is a [`union_all`] or a [`union`]: its first query gives the first rows, and the next
+/// one joins the table `name` to find more, until it finds none. A `limit` on the union limits
+/// the rows of the expression, which MySQL and SQLite accept and PostgreSQL and MariaDB refuse,
+/// and only SQLite accepts an `order_by` on it.
+///
+/// ```
+/// use laravel::db::{self, col};
+///
+/// let roots = db::table("categories").select(["id", "parent_id"]).filter(col("parent_id").is_null());
+/// let children = db::table("categories")
+///     .select(["categories.id", "categories.parent_id"])
+///     .join("tree", col("categories.parent_id").eq(col("tree.id")));
+///
+/// let tree = db::table(db::recursive_cte(db::union_all([roots, children]), "tree"));
+/// ```
+pub fn recursive_cte<M, S, Mo, Se>(query: Builder<M, S, Mo, Se>, name: impl Into<String>) -> Source {
+    Source(SourceKind::Cte {
+        name: name.into(),
+        query: Arc::new(query.select),
+        recursive: true,
     })
 }
 
@@ -156,8 +218,15 @@ impl AnyConnection {
 /// `M` is the model a query returns, such as `User` for `User::query()`. A query from
 /// [`db::table`](table) has no model, so each method that runs it maps the rows into the type
 /// that method names.
+///
+/// A model query also knows, at compile time, the tables it reads (`S`), whether it is grouped
+/// (`Mo`), and what it selects (`Se`). Its clauses check their arguments against them, so a query
+/// that reads a column of a table it doesn't join doesn't compile. You rarely name these
+/// parameters: `Builder<Post>` is the query that `Post::query()` returns, and `filter`,
+/// `order_by`, and `limit` keep that type. A join on another model's query, `group_by`, and
+/// `select` change it.
 #[must_use = "a query does nothing until it runs"]
-pub struct Builder<M = ()> {
+pub struct Builder<M = (), S = Cons<M, Nil>, Mo = Ungrouped, Se = Whole<M>> {
     #[doc(hidden)]
     pub on: On,
     pub(crate) select: Select,
@@ -172,22 +241,29 @@ pub struct Builder<M = ()> {
     pub(crate) timestamps: Timestamps,
     /// The table whose columns a model query returns, which its aggregates count distinct rows of.
     pub(crate) model_table: Option<&'static str>,
-    model: PhantomData<fn() -> M>,
+    model: State<M, S, Mo, Se>,
 }
 
-impl<M> Clone for Builder<M> {
+/// What a query knows about itself at compile time.
+type State<M, S, Mo, Se> = PhantomData<fn() -> (M, S, Mo, Se)>;
+
+impl<M, S, Mo, Se> Clone for Builder<M, S, Mo, Se> {
     fn clone(&self) -> Self {
         Self {
+            on: self.on.clone(),
+            select: self.select.clone(),
+            use_write_connection: self.use_write_connection,
+            called_at: self.called_at,
             eager: self.eager.clone(),
             creates: self.creates.clone(),
             timestamps: self.timestamps,
             model_table: self.model_table,
-            ..self.retyped()
+            model: PhantomData,
         }
     }
 }
 
-impl<M> fmt::Debug for Builder<M> {
+impl<M, S, Mo, Se> fmt::Debug for Builder<M, S, Mo, Se> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Builder")
@@ -342,7 +418,7 @@ impl Builder {
     }
 }
 
-impl<M> Builder<M> {
+impl<M, S, Mo, Se> Builder<M, S, Mo, Se> {
     #[doc(hidden)]
     pub fn new(on: On, from: Source) -> Self {
         Self {
@@ -372,6 +448,28 @@ impl<M> Builder<M> {
             model_table: None,
             model: PhantomData,
         }
+    }
+
+    /// The same query, which the compiler takes to read other tables or to have another mode or
+    /// selection.
+    pub(crate) fn restated<S2, Mo2, Se2>(self) -> Builder<M, S2, Mo2, Se2> {
+        Builder {
+            on: self.on,
+            select: self.select,
+            use_write_connection: self.use_write_connection,
+            called_at: self.called_at,
+            eager: self.eager,
+            creates: self.creates,
+            timestamps: self.timestamps,
+            model_table: self.model_table,
+            model: PhantomData,
+        }
+    }
+
+    /// The query of a relation, which reads the tables `S2` that the relation joined.
+    #[doc(hidden)]
+    pub fn __reading<S2>(self) -> Builder<M, S2, Mo, Se> {
+        self.restated()
     }
 
     /// A query of `from` on this query's connection, with none of this query's clauses.
@@ -453,31 +551,54 @@ impl<M> Builder<M> {
     /// let query = db::table("users")
     ///     .join("contacts as c", col("c.user_id").eq(col("users.id")) & col("c.kind").eq("primary"));
     /// ```
-    pub fn join(self, source: impl Into<Source>, on: impl Into<Condition>) -> Self {
-        self.push_join(source.into(), JoinKind::Inner(on.into()))
+    pub fn join<J: JoinSource<M, S>, I>(
+        self,
+        source: J,
+        on: impl JoinOn<M, J::Inner, I>,
+    ) -> Builder<M, J::Inner, Mo, Se> {
+        self.push_join(source.__into_source(), JoinKind::Inner(on.__into_on()))
+            .restated()
     }
 
     /// Add a `left join` on `source`, which keeps every row of the query and fills the joined
     /// columns with NULL where no row matches `on`.
-    pub fn left_join(self, source: impl Into<Source>, on: impl Into<Condition>) -> Self {
-        self.push_join(source.into(), JoinKind::Left(on.into()))
+    pub fn left_join<J: JoinSource<M, S>, I>(
+        self,
+        source: J,
+        on: impl JoinOn<M, J::Left, I>,
+    ) -> Builder<M, J::Left, Mo, Se> {
+        self.push_join(source.__into_source(), JoinKind::Left(on.__into_on()))
+            .restated()
     }
 
     /// Add a `right join` on `source`, which keeps every row of `source` and fills the query's
     /// columns with NULL where no row matches `on`.
-    pub fn right_join(self, source: impl Into<Source>, on: impl Into<Condition>) -> Self {
-        self.push_join(source.into(), JoinKind::Right(on.into()))
+    ///
+    /// A model query that right joins another model's query reads its earlier tables as `Option`s
+    /// from then on, and no longer returns models, so it calls `select` before it runs.
+    pub fn right_join<J: RightJoinSource<M, S>, I>(
+        self,
+        source: J,
+        on: impl JoinOn<M, J::Inner, I>,
+    ) -> Builder<M, J::Right, Mo, J::Selection<Se>> {
+        self.push_join(source.__into_source(), JoinKind::Right(on.__into_on()))
+            .restated()
     }
 
     /// Add a `cross join` on `source`, which pairs every row of the query with every row of
     /// `source`.
-    pub fn cross_join(self, source: impl Into<Source>) -> Self {
-        self.push_join(source.into(), JoinKind::Cross)
+    pub fn cross_join<J: JoinSource<M, S>>(self, source: J) -> Builder<M, J::Inner, Mo, Se> {
+        self.push_join(source.__into_source(), JoinKind::Cross).restated()
     }
 
     fn push_join(mut self, source: Source, kind: JoinKind) -> Self {
         self.select.joins.push(Join { source, kind });
         self
+    }
+
+    /// [`join`](Self::join) for the framework's own joins, which no query checks.
+    pub(crate) fn join_unchecked(self, source: impl Into<Source>, on: Condition) -> Self {
+        self.push_join(source.into(), JoinKind::Inner(on))
     }
 
     /// Keep the rows that meet `condition`.
@@ -493,28 +614,44 @@ impl<M> Builder<M> {
     ///     .filter(col("status").eq("featured") | col("votes").ge(50))
     ///     .filter(role.map(|role| col("role").eq(role)));
     /// ```
-    pub fn filter(mut self, condition: impl IntoCondition) -> Self {
+    pub fn filter<I>(mut self, condition: impl Filter<M, S, I>) -> Self {
+        self.select.filter.extend(condition.into_condition());
+        self
+    }
+
+    /// [`filter`](Self::filter) for the framework's own conditions, which no query checks.
+    pub(crate) fn filter_unchecked(mut self, condition: impl IntoCondition) -> Self {
         self.select.filter.extend(condition.into_condition());
         self
     }
 
     /// Group the rows by columns or expressions.
-    pub fn group_by(mut self, columns: impl IntoIterator<Item: IntoColumn>) -> Self {
-        self.select
-            .group_by
-            .extend(columns.into_iter().map(IntoColumn::into_column));
-        self
+    pub fn group_by<G: GroupBy<M, S, Mo, I>, I>(mut self, columns: G) -> Builder<M, S, G::Mode, Se> {
+        self.select.group_by.extend(columns.__into_groups());
+        self.restated()
     }
 
     /// Keep the groups that meet `condition`, such as `col("*").count().gt(10)`.
-    pub fn having(mut self, condition: impl IntoCondition) -> Self {
+    pub fn having<I>(mut self, condition: impl Having<M, S, Mo, I>) -> Self {
         self.select.having.extend(condition.into_condition());
         self
     }
 
     /// Order the rows by a column name in ascending order, or by an expression with a direction,
     /// such as `col("created_at").desc()`. Each call adds to the existing ordering.
-    pub fn order_by(mut self, order: impl Into<Order>) -> Self {
+    pub fn order_by<I>(mut self, order: impl OrderIn<M, S, Mo, I>) -> Self {
+        self.select.order_by.push(order.__into_order());
+        self
+    }
+
+    /// [`having`](Self::having) for the framework's own conditions, which no query checks.
+    pub(crate) fn having_unchecked(mut self, condition: impl IntoCondition) -> Self {
+        self.select.having.extend(condition.into_condition());
+        self
+    }
+
+    /// [`order_by`](Self::order_by) for the framework's own orderings, which no query checks.
+    pub(crate) fn order_by_unchecked(mut self, order: impl Into<Order>) -> Self {
         self.select.order_by.push(order.into());
         self
     }
@@ -534,13 +671,13 @@ impl<M> Builder<M> {
     /// let posts = Post::query().latest(Post::created_at);
     /// ```
     pub fn latest(self, column: impl OrderColumn<M>) -> Self {
-        self.order_by(column.__order(Direction::Desc))
+        self.order_by_unchecked(column.__order(Direction::Desc))
     }
 
     /// Order the rows by `column`, oldest first. `column` takes the same forms as it does for
     /// [`latest`](Self::latest).
     pub fn oldest(self, column: impl OrderColumn<M>) -> Self {
-        self.order_by(column.__order(Direction::Asc))
+        self.order_by_unchecked(column.__order(Direction::Asc))
     }
 
     /// Order the rows by the position of their `column` value in `values`. Rows whose value isn't
@@ -670,8 +807,8 @@ impl<M> Builder<M> {
     /// ```
     pub fn similar_to(self, column: impl IntoColumn, embedding: &[f32], min_similarity: f64) -> Self {
         let distance = column.into_column().cosine_distance(embedding);
-        self.filter(distance.clone().le(1.0 - min_similarity))
-            .order_by(distance)
+        self.filter_unchecked(distance.clone().le(1.0 - min_similarity))
+            .order_by_unchecked(distance)
     }
 
     /// Apply `clauses` to this query, such as a reusable scope function.

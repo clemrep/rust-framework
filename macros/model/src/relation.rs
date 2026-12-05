@@ -410,6 +410,17 @@ impl Relation {
                     ::laravel::model::ManyToMany::__new(#static_name, self)
                 }
             }
+        } else if let Some(intermediate) = self.intermediate()? {
+            // The relation's query joins the intermediate model, so it may read that model too.
+            let doc = format!(
+                "The `{field}` relation: a query of this model's related rows, which also reads the model the relation goes through."
+            );
+            quote! {
+                #[doc = #doc]
+                #vis fn #ident(&self) -> ::laravel::db::Builder<#related, ::laravel::db::typed::Tables![#related, #intermediate]> {
+                    <dyn #relation>::query(#static_name, self).__reading()
+                }
+            }
         } else {
             let doc = format!("The `{field}` relation: a query of this model's related rows.");
             quote! {
@@ -607,8 +618,8 @@ impl Relation {
                 type Slot = #ty;
 
                 const NAME: &'static str = #name;
-                const TYPE: ::laravel::model::Column<#model, #morph_ty> = #model::#morph_ident;
-                const ID: ::laravel::model::Column<#model, #key_ty> = #model::#key_ident;
+                const TYPE: ::laravel::model::Column<#model, #morph_ty> = #model::#morph_ident.__unnamed();
+                const ID: ::laravel::model::Column<#model, #key_ty> = #model::#key_ident.__unnamed();
 
                 fn field(__laravel_parent: &mut #model) -> &mut #ty {
                     &mut __laravel_parent.#ident
@@ -734,6 +745,19 @@ impl Relation {
             .iter()
             .find(|(option, _)| option == name)
             .map(|(_, value)| value)
+    }
+
+    /// The model that a through relation goes through: `Environment` in
+    /// `#[has_many_through(Project::environments, Environment::deployments)]`.
+    fn intermediate(&self) -> syn::Result<Option<syn::Path>> {
+        let Some(through) = &self.through else {
+            return Ok(None);
+        };
+        let mut path: syn::Path = syn::parse2(through.second.clone())?;
+        path.segments.pop();
+        path.segments.pop_punct();
+
+        Ok(Some(path))
     }
 
     /// A `Definition` constructor call for this relation, with its `filter` and how it picks one

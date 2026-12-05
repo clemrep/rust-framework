@@ -13,6 +13,13 @@
     - [Filtering with typed columns](#filtering-with-typed-columns)
     - [Aggregates](#aggregates)
     - [Comparing with subqueries](#comparing-with-subqueries)
+    - [Joining models](#joining-models)
+    - [Joining a table twice](#joining-a-table-twice)
+    - [Selecting columns](#selecting-columns)
+    - [Grouping results](#grouping-results)
+    - [Window functions](#window-functions)
+    - [Views of a query](#views-of-a-query)
+    - [What the compiler checks](#what-the-compiler-checks)
     - [Paginating results](#paginating-results)
     - [Scopes](#scopes)
     - [Chunking and streaming](#chunking-and-streaming)
@@ -538,9 +545,9 @@ Here are all of the comparison and ordering methods available on typed columns:
 | `is_today()`, `is_before_today()`, `is_after_today()` | `Timestamp` and `Option<Timestamp>` columns | The column's date `=`, `<`, or `>` today's date in UTC |
 | `asc()`, `desc()` | Every column | An ordering |
 
-You may also pass typed columns anywhere the query builder expects a column, including `order_by`, `pluck`, and `group_by([Post::user_id])`.
+You may also pass typed columns anywhere the query builder expects a column, including `order_by`, `pluck`, [`select`](#selecting-columns), and [`group_by`](#grouping-results). A model query only accepts the columns of the tables it reads, and `pluck` only those of its own model, so a query of `Post` that filters on `User::name` does not compile until it [joins `User`](#joining-models).
 
-When you need a SQL condition that typed columns do not model, combine them with `db::raw!`:
+When you need a SQL condition that typed columns do not model, combine them with `db::raw!`. The compiler does not check what a raw expression reads:
 
 ```rust
 use laravel::db;
@@ -575,20 +582,20 @@ let top_votes: Option<i64> = Post::query().max(Post::votes).await?;
 <a name="comparing-with-subqueries"></a>
 ### Comparing with subqueries
 
-Sometimes the value you want to compare against lives in another table or requires an aggregate across rows. For example, you might list the posts written by anyone who has commented on a featured post, or the posts with more votes than the site's average. Rather than loading those values first, call `select_column` on a model query to narrow it to a single column or aggregate expression, and pass it to `is_in` or any comparison so the database runs it as a subquery:
+Sometimes the value you want to compare against lives in another table or requires an aggregate across rows. For example, you might list the posts written by anyone who has commented on a featured post, or the posts with more votes than the site's average. Rather than loading those values first, call `select` on a model query to narrow it to a single column or aggregate expression, and pass it to `is_in` or any comparison so the database runs it as a subquery:
 
 ```rust
 let commented = Comment::query()
-    .join("posts", Post::id.eq(Comment::post_id))
+    .join(Post::query(), Post::id.eq(Comment::post_id))
     .filter(Post::featured.eq(true))
-    .select_column(Comment::user_id);
+    .select(Comment::user_id);
 
 let posts = Post::query()
     .filter(Post::user_id.is_in(commented))
     .get()
     .await?;
 
-let average = Post::query().select_column(Post::votes.avg());
+let average = Post::query().select(Post::votes.avg());
 
 let popular = Post::query()
     .filter(Post::votes.gt(average))
@@ -596,7 +603,337 @@ let popular = Post::query()
     .await?;
 ```
 
-You may pass any typed column, column aggregate (`count`, `count_distinct`, `sum`, `avg`, `min`, `max`), or `db::table` query selecting a single column.
+You may pass any typed column, column aggregate (`count`, `count_distinct`, `sum`, `avg`, `min`, `max`), or `db::table` query selecting a single column. The subquery's value must be of the same kind as the column: a subquery that selects a `String` does not compare with a number, and a subquery that selects two columns is not a value.
+
+A subquery that reads the query around it is a correlated subquery. It names the outer model with `correlated`, and may then compare its own columns with that model's. Pass it to `db::exists` to keep the rows it finds a match for. For example, this query retrieves the posts that received a comment after their last edit:
+
+```rust
+use laravel::db;
+
+let recent = Comment::query()
+    .correlated::<Post>()
+    .filter(Comment::post_id.eq(Post::id) & Comment::created_at.gt(Post::updated_at));
+
+let active = Post::query().filter(db::exists(recent)).get().await?;
+```
+
+Call `scalar` on a subquery that selects one value to use that value as an expression, in a comparison or a selection. The value is an `Option`, because the subquery may find no row:
+
+```rust
+let votes = Post::query()
+    .correlated::<User>()
+    .filter(Post::user_id.eq(User::id))
+    .select(Post::votes.sum())
+    .scalar();
+
+let totals: Vec<(String, Option<i64>)> = User::query()
+    .select((User::name, votes))
+    .get()
+    .await?;
+```
+
+A correlated subquery only fits a query of the model it named, so passing `recent` to a query of `User` does not compile. When the related rows belong to a [relationship](model-relationships.md#filtering-by-related-rows), `has_where` and `User::posts.count()` write the same subqueries for you.
+
+<a name="joining-models"></a>
+### Joining models
+
+To read another model's columns in a query, join that model's query with `join` or `left_join`. The query may then filter, order, select, and group by the joined model's columns. For example, this query retrieves the published posts written by French authors, sorted by author name:
+
+```rust
+let posts = Post::query()
+    .join(User::query(), Post::user_id.eq(User::id))
+    .filter(Post::published_at.is_not_null())
+    .filter(User::country.eq("FR"))
+    .order_by(User::name)
+    .get()
+    .await?;
+```
+
+The query still returns `Post` models. If the joined query has clauses of its own, such as `User::query().filter(User::active.eq(true))`, it joins as a subquery that keeps the table's name, so the rest of the query reads its columns the same way.
+
+You may still join a table by name, with the same arguments as [`db::table` joins](queries.md#joins). The compiler knows nothing about a table named by a string, so name its columns with `col`:
+
+```rust
+use laravel::db::col;
+
+let posts = Post::query()
+    .join("users", col("users.id").eq(Post::user_id))
+    .filter(col("users.country").eq("FR"))
+    .get()
+    .await?;
+```
+
+`right_join` keeps the rows of the joined model that match no row of the query, so the columns of the models the query read until then become `Option`s. Such a query no longer returns models: `select` what it reads. For example, this query retrieves every user with the titles of their posts, including the users who wrote none:
+
+```rust
+let titles: Vec<(String, Option<String>)> = Post::query()
+    .right_join(User::query(), Post::user_id.eq(User::id))
+    .select((User::name, Post::title))
+    .get()
+    .await?;
+```
+
+<a name="joining-a-table-twice"></a>
+### Joining a table twice
+
+To join a model's table with itself, or to read in a subquery the table of the query around it, give the table a second name with `model::alias!`. `Manager::query()` then reads the `employees` table as `Manager`, and `Manager::col(..)` names one of its columns. For example, this query retrieves every employee with the name of their manager:
+
+```rust
+use laravel::model;
+
+model::alias!(pub Manager = Employee);
+
+let reports: Vec<(String, Option<String>)> = Employee::query()
+    .left_join(Manager::query(), Employee::manager_id.eq(Manager::col(Employee::id)))
+    .select((Employee::name, Manager::col(Employee::name)))
+    .get()
+    .await?;
+```
+
+The compiler tells the two names apart: `Manager::col(Employee::name)` only fits a query that joined `Manager`. An alias has no model of its own, so a query that starts from `Manager::query()` must `select` the columns it reads.
+
+<a name="selecting-columns"></a>
+### Selecting columns
+
+When you only need a few columns, pass a column or a tuple of up to eight columns to `select`. Each row is then a value or a tuple with the columns' own types, rather than a model:
+
+```rust
+let titles: Vec<(i64, String)> = Post::query()
+    .select((Post::id, Post::title))
+    .order_by(Post::id)
+    .get()
+    .await?;
+```
+
+A selection also takes expressions, such as `Post::votes * 2`, aggregates, such as `Post::votes.sum()` and `db::count()`, and the columns of a joined model. Arithmetic combines numbers of one type, so `Post::votes + 1` is an `i64` and `Post::votes + 1.5` does not compile. To add, subtract, or multiply numbers of two types, give one the type of the other with `read_as`, as in `Line::price * Line::quantity.read_as::<Decimal>()`: the SQL is unchanged, and the compiler takes your word that the database returns that type. Whole numbers have a remainder, which is an `Option` because some databases answer a remainder by zero with `NULL`. A typed expression has no quotient, because databases disagree on the type of one: divide in a [`db::table` query](queries.md), which does not check its expressions. A column read through a `left_join` is an `Option`, because a row with no match holds `NULL` there:
+
+```rust
+let authors: Vec<(String, Option<String>)> = User::query()
+    .left_join(Post::query(), Post::user_id.eq(User::id))
+    .select((User::name, Post::title))
+    .get()
+    .await?;
+```
+
+Reading rows into a type that does not match the selection, such as `Vec<(String, String)>` here, does not compile. A selected query runs with `get`, `first`, `sole`, and `cursor`, and keeps accepting `filter`, `order_by`, `limit`, and `offset`.
+
+To read the rows into a struct rather than a tuple, derive `db::FromRow` on the struct and build the selection with `db::select_as!`, which gives every field the column or expression it reads:
+
+```rust
+use laravel::db;
+
+#[derive(db::FromRow)]
+struct Byline {
+    title: String,
+    author: Option<String>,
+}
+
+let bylines: Vec<Byline> = Post::query()
+    .left_join(User::query(), Post::user_id.eq(User::id))
+    .select(db::select_as!(Byline {
+        title: Post::title,
+        author: User::name,
+    }))
+    .get()
+    .await?;
+```
+
+Each field must have the type of what it reads, and the selection must set every field. Declaring `author` as a `String` here does not compile, because a left-joined column is an `Option`. The query selects the fields in the order of their names rather than as written, so that two selections of one struct unite whichever way each lists them. Code that reads the columns by position, such as `insert_using` or a tuple read from `into_table_query()`, sees them in that order.
+
+Two selections with the same row type combine with `union` or `union_all`, even when they read different models. The union reads no table of its own, so order it by the name of a selected column:
+
+```rust
+let emails: Vec<String> = User::query()
+    .select(User::email)
+    .union(Lead::query().select(Lead::email))
+    .order_by("email")
+    .get()
+    .await?;
+```
+
+<a name="grouping-results"></a>
+### Grouping results
+
+To aggregate rows by group, pass a column or a tuple of columns to `group_by`, then select the grouped columns and the aggregates you need. `having` filters the groups, and `order_by` sorts them. For example, this query retrieves the total votes and post count of every author with more than five posts:
+
+```rust
+use laravel::db;
+
+let totals: Vec<(i64, Option<i64>, u64)> = Post::query()
+    .group_by(Post::user_id)
+    .select((Post::user_id, Post::votes.sum(), db::count()))
+    .having(db::count().gt(5))
+    .order_by(Post::votes.sum().desc())
+    .get()
+    .await?;
+```
+
+A grouped query only reads a column outside an aggregate when the query groups by it, as the database requires. Selecting `Post::title` in the query above does not compile, nor does a `having` without a `group_by`, or an aggregate in `filter`.
+
+Grouping by a model's primary key lets the query read every column of that model, so the query keeps returning models. For example, this query retrieves the users who wrote at least three posts:
+
+```rust
+let busy: Vec<User> = User::query()
+    .join(Post::query(), Post::user_id.eq(User::id))
+    .group_by(User::id)
+    .having(Post::id.count().ge(3))
+    .get()
+    .await?;
+```
+
+A query takes one `group_by`, and may call it before or after `select`. Call `order_by` after both: the compiler checks an ordering against the query as it stands, so an ordering written before `group_by` is not checked against the groups.
+
+On PostgreSQL, grouping by the key of a joined model reads that model's other columns only when the model's query is joined as it is. A condition on the joined model therefore goes in the join's condition, as in `.join(User::query(), Post::user_id.eq(User::id) & User::active.eq(true))`, rather than in a filter of `User::query()`.
+
+<a name="window-functions"></a>
+### Window functions
+
+A window function computes a value for each row from the rows around it, without grouping them. Describe those rows with `db::window()`, `partition_by`, and `order_by`, then call `over` on `db::row_number()`, `db::rank()`, `db::dense_rank()`, or an aggregate. For example, this query numbers each author's posts from the most voted, next to the author's total votes:
+
+```rust
+use laravel::db;
+
+let by_author = db::window().partition_by(Post::user_id);
+
+let ranked: Vec<(String, u64, Option<i64>)> = Post::query()
+    .select((
+        Post::title,
+        db::row_number().over(by_author.clone().order_by(Post::votes.desc())),
+        Post::votes.sum().over(by_author),
+    ))
+    .get()
+    .await?;
+```
+
+A window with an order makes an aggregate run up to the current row, as a running total does. A query selects a window's value and orders by it. A database computes windows after it filters the rows, so a window's value is not a condition: to filter by one, select it into a [view](#views-of-a-query).
+
+<a name="views-of-a-query"></a>
+### Views of a query
+
+A view gives the rows of a query a name and typed columns, so that another query may join them or filter them. Declare the view as a struct with `#[view]`, with one field per column, and select it with `db::select_as!`:
+
+```rust
+use laravel::db;
+use laravel::model::view;
+
+#[view]
+pub struct AuthorTotal {
+    pub user_id: i64,
+    pub votes: Option<i64>,
+    pub posts: u64,
+}
+
+let totals = Post::query()
+    .group_by(Post::user_id)
+    .select(db::select_as!(AuthorTotal {
+        user_id: Post::user_id,
+        votes: Post::votes.sum(),
+        posts: db::count(),
+    }));
+```
+
+Run as it is, the query returns `AuthorTotal` rows. Call `derived` to make it a derived table, or `cte` to make it a common table expression (a `WITH` clause), and join it as you would join a model. For example, this query retrieves the authors of at least ten posts:
+
+```rust
+let prolific: Vec<(String, u64)> = User::query()
+    .join(totals.cte(), AuthorTotal::user_id.eq(User::id))
+    .filter(AuthorTotal::posts.ge(10))
+    .select((User::name, AuthorTotal::posts))
+    .get()
+    .await?;
+```
+
+Call `query` on the derived table or the expression to query the view's own rows. This is how a query filters by a window function. For example, this query retrieves each author's most voted post:
+
+```rust
+#[view]
+pub struct Ranked {
+    pub title: String,
+    pub position: u64,
+}
+
+let by_votes = db::window().partition_by(Post::user_id).order_by(Post::votes.desc());
+
+let best: Vec<Ranked> = Post::query()
+    .select(db::select_as!(Ranked {
+        title: Post::title,
+        position: db::row_number().over(by_votes),
+    }))
+    .derived()
+    .query()
+    .filter(Ranked::position.eq(1))
+    .get()
+    .await?;
+```
+
+A recursive view reads its own rows, which is how a query walks a tree. Write the first rows and the step as two selections of the view, join `itself()` in the step, combine them with `union_all`, and call `recursive`. For example, this query retrieves a category and everything below it:
+
+```rust
+#[view]
+pub struct Descendant {
+    pub id: i64,
+    pub depth: i64,
+}
+
+let root = Category::query()
+    .filter(Category::id.eq(category.id))
+    .select(db::select_as!(Descendant {
+        id: Category::id,
+        depth: db::value(0_i64),
+    }));
+let children = Category::query()
+    .join(Descendant::itself(), Category::parent_id.eq(Descendant::id))
+    .select(db::select_as!(Descendant {
+        id: Category::id,
+        depth: Descendant::depth + 1,
+    }));
+
+let tree: Vec<Category> = Category::query()
+    .join(root.union_all(children).recursive(), Descendant::id.eq(Category::id))
+    .order_by(Descendant::depth)
+    .get()
+    .await?;
+```
+
+In SQL, a view takes the name of its struct in snake case, such as `author_total`. Pass `#[view(name = "totals")]` to choose another. A query reads a view once: to read the same rows twice, declare a second view.
+
+<a name="what-the-compiler-checks"></a>
+### What the compiler checks
+
+A model query refuses these queries when it compiles, rather than when the database runs them:
+
+| The query | The check |
+| --- | --- |
+| `filter`, `order_by`, `select`, `group_by`, `having`, and a join's condition | Every typed column belongs to the query's model or to a model it joined |
+| `pluck`, `value`, `sum`, `avg`, `min`, and `max` | The column belongs to the query's model. Select an aggregate to read a joined model's column |
+| `filter` and a join's condition | No aggregate |
+| `having` | The query has a `group_by`, and every column outside an aggregate is grouped |
+| `order_by` | Without a `group_by`, no aggregate. With one, grouped columns and aggregates only |
+| `select` | Without a `group_by`, columns only or aggregates only. With one, grouped columns and aggregates only |
+| A comparison | Both sides have the same kind of type, and `is_null`, `like`, `sum`, and `avg` only exist on the columns they suit |
+| A subquery as a value or a list | It selects one value, of the column's kind |
+| A [scope](#scopes) or a relationship's condition | It filters a query that reads its model |
+| `right_join` of a model's query | The columns of the earlier models are `Option`s, and the query selects what it reads |
+| `db::select_as!` | Every field of the struct is set, with the type of what it reads |
+| A [window function](#window-functions) | Its columns belong to the query, and the query selects it or orders by it |
+| A column of an [alias](#joining-a-table-twice) or a [view](#views-of-a-query) | The query reads that alias or that view |
+
+The checks apply to typed columns. A column named by a string, `col(..)`, `db::raw!`, and a table joined by its name are not checked, and remain the way to write what typed columns do not model.
+
+The compiler does not check everything a database does. PostgreSQL and MySQL still refuse these when the query runs, and SQLite accepts some of them:
+
+- An ordering written before the `group_by` that makes it invalid.
+- An empty array or `Vec` passed to `group_by`, which groups nothing.
+- The key of a joined model as a `group_by`, on PostgreSQL, when the joined query has a filter of its own, as [grouping](#grouping-results) describes.
+- `count_distinct().over(..)`, which no supported database computes over a window.
+- An `order_by` on a recursive view's union, which only SQLite accepts, and a `limit` on one, which PostgreSQL and MariaDB refuse. Order and limit the query that reads the view instead.
+- `itself()` outside a recursive view.
+- A view or an alias that one query joins twice.
+- A column of a [join row](model-relationships.md#defining-join-row-models) in a query that doesn't join its table, because the query of a many-to-many relationship joins that table without naming it.
+- A `correlated` query that runs by itself rather than as a subquery, since the outer model it names is not there.
+- `exists()` on a selection that mixes columns and aggregates without a `group_by`. `get`, `first`, and a subquery check the selection, and `exists()` doesn't read it.
+
+To hand a typed condition to code that expects an untyped one, call `unchecked()` on it, and to keep building a selected query with the untyped [query builder](queries.md), call `into_table_query()`.
 
 <a name="paginating-results"></a>
 ### Paginating results
@@ -616,17 +953,17 @@ You may also call `simple_paginate` for previous/next pagination without a total
 <a name="scopes"></a>
 ### Scopes
 
-If you find yourself reusing the same filter across queries, like popular or published posts, you can define a scope as an associated function on your model returning `db::Condition`, then pass it to `filter`:
+If you find yourself reusing the same filter across queries, like popular or published posts, you can define a scope as an associated function on your model returning `db::Predicate<Post>`, a condition on `Post`, then pass it to `filter`:
 
 ```rust
-use laravel::db::Condition;
+use laravel::db::Predicate;
 
 impl Post {
-    pub fn popular() -> Condition {
+    pub fn popular() -> Predicate<Post> {
         Post::votes.gt(100)
     }
 
-    pub fn is_published() -> Condition {
+    pub fn is_published() -> Predicate<Post> {
         Post::published_at.is_not_null()
     }
 }
@@ -639,11 +976,23 @@ let posts = Post::query()
 
 Because `#[model]` defines a typed column constant for every field, give scopes distinct names from column fields (`is_published` rather than `published_at`).
 
+A `Predicate<Post>` filters any query that reads posts: a query of `Post`, and a query of another model that [joins `Post::query()`](#joining-models). Passing it to a query that does not read posts fails to compile. Conditions on one model share this type whichever columns they read, so you may return them from the arms of a `match`, collect them in a `Vec`, and combine them with `&`, `|`, `!`, `db::any`, and `db::all`. To combine conditions on two different models, use `and` or `or`, as in `Post::popular().and(User::country.eq("FR"))`.
+
+A condition that compares two columns with each other keeps track of both columns in its type. Call `scoped()` to return it as a `Predicate<Post>`:
+
+```rust
+impl Post {
+    pub fn edited() -> Predicate<Post> {
+        Post::updated_at.gt(Post::created_at).scoped()
+    }
+}
+```
+
 Scopes may also accept parameters, such as filtering posts by a specific author:
 
 ```rust
 impl Post {
-    pub fn by(user: &User) -> Condition {
+    pub fn by(user: &User) -> Predicate<Post> {
         Post::user_id.eq(user.id)
     }
 }
@@ -1174,13 +1523,13 @@ let rows = row!([
 let affected = User::upsert(rows, [User::email], [User::name]).await?;
 ```
 
-Because typed columns carry their Rust type, Rust arrays only accept columns of the same type. When matching on or updating columns with different types (for example, a `String` and an `Option<Timestamp>`), pass a tuple instead:
+Because each typed column has a type of its own, a Rust array holds one column. To match on or update several columns, pass a tuple instead:
 
 ```rust
-// Same column types (`i64` and `i64`): pass an array...
-Post::upsert(posts, [Post::id], [Post::votes, Post::views]).await?;
+// One column: pass an array...
+Post::upsert(posts, [Post::id], [Post::votes]).await?;
 
-// Mixed column types (`String` and `Option<Timestamp>`): pass a tuple...
+// Several columns: pass a tuple...
 User::upsert(users, [User::email], (User::name, User::email_verified_at)).await?;
 ```
 
